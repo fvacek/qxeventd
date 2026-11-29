@@ -206,6 +206,7 @@ impl State {
     /// `expected_sha1` is the SHA-1 of the uncompressed database.
     pub async fn commit_pushed_event_db(app_state: SharedAppState, event_id: EventId, expected_sha1: Vec<u8>, client_command_sender: ClientCommandSender) -> anyhow::Result<()> {
         let pushed_file = pushed_event_db_file(event_id);
+        info!("commit pushed event db: {pushed_file}");
         // Removes the decompressed file and its SQLite journal files on any failure, including
         // a panic or cancellation of this future. Once it is installed, there is nothing left to remove.
         let tmp_file = DropGuard::new(format!("{pushed_file}.inflate-tmp-{:016x}", rand::random::<u64>()), |path| {

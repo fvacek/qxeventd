@@ -1246,3 +1246,26 @@ fn event_config_set_emits_recchng() {
         assert_eq!(res.as_str(), "Prague");
     });
 }
+
+#[test]
+fn push_db_commit_reopens_open_event_only() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        for was_open in [true, false] {
+            let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+            if was_open {
+                client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+            }
+            let ((), db_image) = with_event_db_image(b"", |conn| {
+                conn.execute_batch(&format!("CREATE TABLE t (id INTEGER); {}", minimal_config_sql())).unwrap();
+            });
+            push_db_call(&mut client, event_id, "append", RpcValue::from(&compress(&db_image)[..])).await.unwrap();
+            client.signals.clear();
+
+            push_db_call(&mut client, event_id, "commit", sha1_of(&db_image)).await.unwrap();
+            let expected: Vec<String> = if was_open { vec!["false".into(), "true".into()] } else { vec![] };
+            assert_eq!(take_is_open_chng_signals(&mut client, event_id), expected, "was_open: {was_open}");
+            assert_eq!(is_open(&mut client, event_id).await, was_open);
+        }
+    });
+}

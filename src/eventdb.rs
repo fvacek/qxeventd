@@ -183,6 +183,7 @@ pub fn column_default(table: &str, column: &str) -> Option<&'static DbValue> {
 }
 
 fn load_schema_columns() -> anyhow::Result<HashMap<String, TableColumns>> {
+    info!("Loading schema columns");
     let mut conn = Connection::open_in_memory()?;
     migrate_event_db_connection(&mut conn)?;
     // pragma_table_xinfo.hidden: 2 = VIRTUAL generated column, 3 = STORED generated column
@@ -207,6 +208,7 @@ fn load_schema_columns() -> anyhow::Result<HashMap<String, TableColumns>> {
             table_columns.generated.push(column);
         }
     }
+    info!("Schema columns loaded");
     Ok(schema_columns)
 }
 
