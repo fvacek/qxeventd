@@ -1,5 +1,5 @@
 use chrono::{DateTime, FixedOffset};
-use qxsql::{QxSqlApi, QxSqlApiRecChng, sql::record_from_slice};
+use qxsql::{QxSqlApi, QxSqlApiRecChng, sql::{DbValue, record_from_slice}};
 use shvclient::{ClientCommandSender, clientnode::{META_METHOD_DIR, META_METHOD_LS, Method, RequestHandlerResult, err_unresolved_request}};
 use shvproto::{RpcValue, Value};
 use shvrpc::{RpcMessage, metamethod::{AccessLevel, Flags, MetaMethod}};
@@ -23,7 +23,7 @@ const DIR_NODE_METHODS: &[MetaMethod] = &[META_METHOD_DIR, META_METHOD_LS];
 const ROOT_NODE_METHODS: &[MetaMethod] = &[
     META_METHOD_DIR,
     META_METHOD_LS,
-    MetaMethod::new_static(METH_GET, Flags::IsGetter, AccessLevel::Read, "", EventConfig::RPC_TYPE_STR, &[], ""),
+    MetaMethod::new_static(METH_GET, Flags::IsGetter, AccessLevel::Read, "", EventConfig::RPC_TYPE_STR, &[(SIG_CHNG, Some(EventConfig::RPC_TYPE_STR))], ""),
 ];
 
 macro_rules! value_node_methods {
@@ -191,16 +191,21 @@ impl ConfigNode {
 }
 
 /// Inserts or updates the event `config` table value of `key` and emits `recchng`.
-async fn set_config_value(sql_api: &LocalEventSqlApi, key: &str, value: &str, issuer: Option<String>) -> anyhow::Result<()> {
-    let result = sql_api.query("SELECT id FROM config WHERE id = :id", Some(&record_from_slice(&[("id", key.into())]))).await?;
-    if result.rows.is_empty() {
-        let record = record_from_slice(&[("id", key.into()), ("cvalue", value.into())]);
-        sql_api.create_record_with_recchng("config", &record, issuer).await?;
-    } else {
-        let record = record_from_slice(&[("cvalue", value.into())]);
-        sql_api.update_record_with_recchng("config", key.into(), &record, issuer).await?;
+/// Returns `false` without writing if the stored value is the same already.
+async fn set_config_value(sql_api: &LocalEventSqlApi, key: &str, value: &str, issuer: Option<String>) -> anyhow::Result<bool> {
+    let result = sql_api.query("SELECT CAST(cvalue AS TEXT) AS cvalue FROM config WHERE id = :id", Some(&record_from_slice(&[("id", key.into())]))).await?;
+    match result.rows.first() {
+        None => {
+            let record = record_from_slice(&[("id", key.into()), ("cvalue", value.into())]);
+            sql_api.create_record_with_recchng("config", &record, issuer).await?;
+        }
+        Some(row) if row.first().and_then(DbValue::as_str) == Some(value) => return Ok(false),
+        Some(_) => {
+            let record = record_from_slice(&[("cvalue", value.into())]);
+            sql_api.update_record_with_recchng("config", key.into(), &record, issuer).await?;
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// [`EventConfig`] exposed as a node tree, `stages/<n>` is the stage `n` config.
@@ -241,11 +246,15 @@ pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: Event
                         }
                         let (key, value) = node.config_value(rq.param().unwrap_or_default())
                             .map_err(|err| str_to_rpc_error(&err))?;
-                        set_config_value(&sql_api, &key, &value, issuer).await.map_err(anyhow_to_rpc_error)?;
-                        // signal the value as stored, date time loses its sub-second part for example
+                        if !set_config_value(&sql_api, &key, &value, issuer).await.map_err(anyhow_to_rpc_error)? {
+                            return Ok(RpcValue::null());
+                        }
+                        // reload, other values can depend on the changed one, stages on stageCount for example
                         let config = EventConfig::load(&sql_api).await.map_err(anyhow_to_rpc_error)?;
-                        let shv_path = format!("eventctl/{event_id}/config/{path}");
-                        client_cmd_tx.send_message(RpcMessage::new_signal(&shv_path, SIG_CHNG).with_param(node.get(&config)))
+                        let config_path = format!("eventctl/{event_id}/config");
+                        client_cmd_tx.send_message(RpcMessage::new_signal(&format!("{config_path}/{path}"), SIG_CHNG).with_param(node.get(&config)))
+                            .map_err(|err| anyhow_to_rpc_error(err.into()))?;
+                        client_cmd_tx.send_message(RpcMessage::new_signal(&config_path, SIG_CHNG).with_param(config.to_rpcvalue()))
                             .map_err(|err| anyhow_to_rpc_error(err.into()))?;
                         Ok(RpcValue::null())
                     })

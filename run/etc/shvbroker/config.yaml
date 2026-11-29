@@ -4,7 +4,7 @@ listen:
 - url: ws://0.0.0.0:3777
 use_access_db: true
 shv2_compatibility: false
-data_directory: /tmp/qx/shvbroker
+data_directory: /home/fanda/t/qx/shvbroker
 access:
   users:
     admin:
@@ -64,7 +64,7 @@ access:
       roles:
       - client
       access:
-      - shvRI: test/**:*
+      - shvRI: qx/**:*
         grant: cfg
     qxeventd:
       roles:
@@ -72,13 +72,13 @@ access:
       access:
       - shvRI: .broker/access/mounts:setValue
         grant: su
-      - shvRI: test/qx/**:*
+      - shvRI: qx/**:*
         grant: cfg
     qxanonymous:
       roles:
       - client
       access:
-      - shvRI: test/qx/qxeventd/eventctl/**:*
+      - shvRI: qx/qxeventd/eventctl/**:*
         grant: rd
     qxauthorized:
       roles:
@@ -90,6 +90,11 @@ access:
       roles:
       - qxauthorized
   mounts:
+policies:
+  qxeventd:
+    allowed_ip: null              # null = any IP
+    can_mount_via_device_id: false
+    allowed_mounts: ["qx/qxeventd"]
 tunnelling:
   enabled: false
 azure: null

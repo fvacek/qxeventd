@@ -65,6 +65,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     } else {
         Config::default()
     };
+    info!("config: {config:?}");
 
     if let Some(url) = cli_opts.url {
         config.client.url = Url::parse(&url)?;

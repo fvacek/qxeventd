@@ -1,9 +1,9 @@
 client:
   url: tcp://localhost?user=qxeventd&password=test
   device_id: null
-  mount: test/qx/qxeventd
+  mount: qx/qxeventd
   heartbeat_interval: 1min
   reconnect_interval: null
-data_dir: /tmp/qx/qxeventd/db
-remote_events_mount_point: test/qx/remotedb
+data_dir: /home/fanda/t/qx/qxeventd/db
+remote_events_mount_point: qx/remotedb
 event_expire_duration: 2d

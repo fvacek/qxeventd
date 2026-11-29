@@ -159,7 +159,7 @@ struct TableColumns {
 /// The bundled schema validity is checked by tests.
 static SCHEMA_COLUMNS: LazyLock<HashMap<String, TableColumns>> = LazyLock::new(|| {
     let schema_columns = load_schema_columns().expect("Bundled event DB schema should be valid");
-    info!("Event DB schema columns: {schema_columns:?}");
+    // info!("Event DB schema columns: {schema_columns:?}");
     schema_columns
 });
 

@@ -1116,6 +1116,15 @@ fn event_config_node_get_set() {
         let chng = client.signals.iter().find(|s| s.method() == Some("chng")).expect("chng signal");
         assert_eq!(chng.shv_path(), Some(name.as_str()));
         assert_eq!(chng.param(), Some(&RpcValue::from("Renamed")));
+        let root_chng = client.signals.iter()
+            .find(|s| s.method() == Some("chng") && s.shv_path() == Some(config.as_str()))
+            .expect("config chng signal");
+        assert_eq!(root_chng.param().unwrap().as_map()["name"], RpcValue::from("Renamed"));
+
+        // setting the same value again is a no-op, no chng nor recchng
+        client.signals.clear();
+        set(&mut client, "name", r#""Renamed""#).await.unwrap();
+        assert!(client.signals.is_empty(), "{:?}", client.signals);
 
         // wrong value type is rejected
         assert!(set(&mut client, "name", "1").await.is_err());
