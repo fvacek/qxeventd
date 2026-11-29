@@ -220,7 +220,7 @@ impl State {
         // a currently running event.
         // The blocking task owns the guard, so the file is not removed while the task, which
         // keeps running when this future is dropped, is still writing it.
-        let (tmp_file, imported_event_info) = {
+        let (tmp_file, imported_qx_event_info) = {
             let pushed_file = pushed_file.clone();
             smol::unblock(move || {
                 let result = (|| {
@@ -236,7 +236,7 @@ impl State {
             }).await
         };
         // The upload is kept on failure, so it can be inspected or fixed and committed again.
-        let record_change = imported_event_info?;
+        let qx_ecent_record_change = imported_qx_event_info?;
         Self::install_event_db(app_state.clone(), event_id, &tmp_file, client_command_sender.clone()).await?;
         // The file has been moved into place, there is nothing left to clean up.
         DropGuard::dismiss(tmp_file);
@@ -244,8 +244,8 @@ impl State {
             warn!("Failed to remove pushed event DB file {pushed_file}: {err}");
         }
 
-        if let rec = record_change.to_record() && !rec.is_empty() {
-            Self::update_event_record(&app_state, event_id, record_change, client_command_sender).await
+        if let rec = qx_ecent_record_change.to_record() && !rec.is_empty() {
+            Self::update_event_record(&app_state, event_id, qx_ecent_record_change, client_command_sender).await
                 .map_err(|err| anyhow!("Event {event_id} database installed, but the event record update failed: {err}"))?;
         }
         Ok(())
@@ -331,7 +331,7 @@ impl State {
     pub async fn close_event_locked(&mut self, event_id: EventId, client_command_sender: ClientCommandSender) -> anyhow::Result<bool> {
         match self.open_events.remove(&event_id) {
             Some(event) => {
-                close_removed_event(event_id, &event, &client_command_sender).await?;
+                close_unlinked_event(event_id, &event, &client_command_sender).await?;
                 Ok(true)
             }
             None => Ok(false),
@@ -344,7 +344,7 @@ impl State {
         let event = app_state.write().await.open_events.remove(&event_id);
         match event {
             Some(event) => {
-                close_removed_event(event_id, &event, &client_command_sender).await?;
+                close_unlinked_event(event_id, &event, &client_command_sender).await?;
                 Ok(true)
             }
             None => Ok(false),
@@ -385,7 +385,7 @@ impl State {
         let mut result = Ok(());
         for (event_id, event) in expired_events {
             info!("Closing event: {event_id} as expired.");
-            if let Err(err) = close_removed_event(event_id, &event, &client_command_sender).await {
+            if let Err(err) = close_unlinked_event(event_id, &event, &client_command_sender).await {
                 error!("Failed to close expired event {event_id}: {err}");
                 result = Err(err);
             }
@@ -433,7 +433,7 @@ async fn load_event_record(db_pool: &async_sqlite::Pool, event_id: EventId) -> a
 }
 
 /// Close DB of an event already removed from open events and notify clients.
-async fn close_removed_event(event_id: EventId, event: &OpenEventCtl, client_command_sender: &ClientCommandSender) -> anyhow::Result<()> {
+async fn close_unlinked_event(event_id: EventId, event: &OpenEventCtl, client_command_sender: &ClientCommandSender) -> anyhow::Result<()> {
     let close_result = event.close().await;
 
     let message = RpcMessage::new_signal("event", "lsmod").with_param(false);
