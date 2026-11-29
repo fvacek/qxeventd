@@ -16,7 +16,7 @@ use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChang
 use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
-use crate::state::{SIG_EVENT_DB_MODE_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
+use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
 
 #[derive(Debug)]
@@ -82,6 +82,7 @@ pub(crate) fn sanitize_user_id(rq: &RpcMessage) -> Option<&str> {
 pub const QX_API_TOKEN: &str = "qx_api_token";
 
 pub const METH_EVENT_DB_MODE: &str = "eventDbMode";
+pub const METH_EVENT_IS_OPEN: &str = "isOpen";
 
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
 pub struct UpdateEventRecordParams {
@@ -338,6 +339,10 @@ pub(crate) async fn request_handler(
                     METH_EVENT_CLOSE, Flags::None, AccessLevel::Read, "",  "", &[], "",
                 ),
                 MetaMethod::new_static(
+                    METH_EVENT_IS_OPEN, Flags::IsGetter, AccessLevel::Read, "", bool::RPC_TYPE_STR,
+                    &[(SIG_EVENT_IS_OPEN_CHNG, Some(bool::RPC_TYPE_STR))], "",
+                ),
+                MetaMethod::new_static(
                     METH_EVENT_DB_MODE, Flags::IsGetter, AccessLevel::Read, "", EventDbMode::RPC_TYPE_STR,
                     &[(SIG_EVENT_DB_MODE_CHNG, Some(EventDbMode::RPC_TYPE_STR))], "",
                 ),
@@ -419,6 +424,9 @@ pub(crate) async fn request_handler(
                         METH_EVENT_CLOSE => m.resolve(EVENTCTL_NODE_METHODS, async move || {
                             let res = State::close_event(&app_state, event_id, client_cmd_tx.clone()).await;
                             res.map_err(anyhow_to_rpc_error)
+                        }),
+                        METH_EVENT_IS_OPEN => m.resolve(EVENTCTL_NODE_METHODS, async move || {
+                            Ok::<_, shvrpc::rpcmessage::RpcError>(RpcValue::from(app_state.read().await.open_events.contains_key(&event_id)))
                         }),
                         METH_EVENT_DB_MODE => m.resolve(EVENTCTL_NODE_METHODS, async move || {
                             let db_mode = State::event_db_mode(&app_state, event_id).await

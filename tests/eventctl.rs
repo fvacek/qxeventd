@@ -129,6 +129,46 @@ fn open_event_returns_event_id_and_mount_point() {
     });
 }
 
+/// `isOpenChng` signal params collected by the client, the collected signals are cleared
+fn take_is_open_chng_signals(client: &mut TestClient, event_id: i64) -> Vec<String> {
+    std::mem::take(&mut client.signals).into_iter()
+        .filter(|sig| sig.method() == Some("isOpenChng"))
+        .inspect(|sig| assert!(sig.shv_path().unwrap_or_default().ends_with(&format!("eventctl/{event_id}")), "{sig}"))
+        .map(|sig| sig.param().map(RpcValue::to_cpon).unwrap_or_default())
+        .collect()
+}
+
+async fn is_open(client: &mut TestClient, event_id: i64) -> bool {
+    client.call(request(&format!("eventctl/{event_id}"), "isOpen", "", "fanda", AccessLevel::Read)).await
+        .unwrap().as_bool()
+}
+
+#[test]
+fn open_and_close_event_emit_is_open_chng() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        assert!(!is_open(&mut client, event_id).await);
+        client.signals.clear();
+
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(take_is_open_chng_signals(&mut client, event_id), vec!["true".to_string()]);
+        assert!(is_open(&mut client, event_id).await);
+
+        // already open event does not emit the signal again
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        assert!(take_is_open_chng_signals(&mut client, event_id).is_empty());
+
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(take_is_open_chng_signals(&mut client, event_id), vec!["false".to_string()]);
+        assert!(!is_open(&mut client, event_id).await);
+
+        // closing a closed event does not emit the signal
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+        assert!(take_is_open_chng_signals(&mut client, event_id).is_empty());
+    });
+}
+
 #[test]
 fn delete_event() {
     smol::block_on(async {

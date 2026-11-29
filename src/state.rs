@@ -24,7 +24,7 @@ use shvrpc::rpc::ShvRI;
 use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use smol::{lock::RwLock, channel};
 
-use crate::eventctlnode::METH_EVENT_DB_MODE;
+use crate::eventctlnode::{METH_EVENT_DB_MODE, METH_EVENT_IS_OPEN};
 use crate::localdbsqlapi::LocalDbSqlApi;
 use crate::eventdb::{import_event_db_file, migrate_event_db};
 use crate::eventsqlapi::LocalEventSqlApi;
@@ -439,6 +439,7 @@ async fn close_unlinked_event(event_id: EventId, event: &OpenEventCtl, client_co
     let message = RpcMessage::new_signal("event", "lsmod").with_param(false);
     client_command_sender.send_message(message)
         .map_err(|e| anyhow!("Failed to send message {}", e))?;
+    emit_event_open_chng(client_command_sender, event_id, false);
     close_result.map_err(|e| e.context(format!("Failed to close event {event_id} DB")))
 }
 
@@ -462,6 +463,7 @@ pub(crate) async fn open_event(app_state: SharedAppState, event_id: EventId, rpc
     let message = RpcMessage::new_signal("event", "lsmod").with_param(true);
     rpc_client.send_message(message)
         .map_err(|e| anyhow!("Failed to send message {}", e))?;
+    emit_event_open_chng(&rpc_client, event_id, true);
 
     Ok(event_shv_path)
 }
@@ -843,6 +845,16 @@ fn emit_event_db_mode_chng(rpc_client: &ClientCommandSender, event_id: EventId, 
         .with_param(db_mode.to_rpcvalue());
     if let Err(err) = rpc_client.send_message(message) {
         error!("Failed to send {SIG_EVENT_DB_MODE_CHNG} signal for event {event_id}: {err}");
+    }
+}
+
+pub(crate) const SIG_EVENT_IS_OPEN_CHNG: &str = "isOpenChng";
+
+fn emit_event_open_chng(rpc_client: &ClientCommandSender, event_id: EventId, is_open: bool) {
+    let message = RpcMessage::new_signal_with_source(format!("eventctl/{event_id}"), SIG_EVENT_IS_OPEN_CHNG, METH_EVENT_IS_OPEN)
+        .with_param(is_open);
+    if let Err(err) = rpc_client.send_message(message) {
+        error!("Failed to send {SIG_EVENT_IS_OPEN_CHNG} signal for event {event_id}: {err}");
     }
 }
 
