@@ -1626,3 +1626,62 @@ fn late_entries_feed_access_rights() {
         assert_error_contains(client.call(late_entries_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await, "not open");
     });
 }
+
+async fn query_rows(client: &mut TestClient, event_id: i64, query: &str) -> Vec<RpcValue> {
+    let param = RpcValue::from(vec![RpcValue::from(query), RpcValue::from(shvproto::Map::new())]).to_cpon();
+    let res = client.call(request(&format!("eventctl/{event_id}/sql"), "query", &param, "fanda", AccessLevel::Read)).await.unwrap();
+    res.as_map()["rows"].as_list().to_vec()
+}
+
+#[test]
+fn late_entries_queued_in_replica_mode_are_applied_in_master_mode() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        let existing_id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap().as_int();
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        let qxchanges_before = qxchanges_count(&mut client, event_id).await;
+
+        update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
+        update_late_entry(&mut client, event_id, &change_entry(2, existing_id, 5), "olga").await.unwrap();
+        update_late_entry(&mut client, event_id, &new_entry(2, 7), "eve@example.com").await.unwrap();
+        // queued updates were authorized, they are applied as they are
+        client.call(request(&format!("eventctl/{event_id}"), "updateLateEntry", &drop_entry(2, existing_id), "admin", AccessLevel::Service)).await.unwrap();
+        assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before);
+
+        set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
+        let rows = query_rows(&mut client, event_id, "SELECT user_id, stage_id, foreign_table, foreign_id, data FROM qxchanges WHERE data_type = 'LateEntry' ORDER BY id").await;
+        let rows: Vec<_> = rows.iter().map(|row| row.to_cpon()).collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].starts_with(r#"["eve@example.com",3,"classes",6,"#) && rows[0].contains("Novak"), "{}", rows[0]);
+        assert!(rows[1].starts_with(r#"["eve@example.com",2,"classes",7,"#), "{}", rows[1]);
+
+        // the feed is consumed
+        let feed = client.call(late_entries_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
+        assert_eq!(client.call(late_entries_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await.unwrap(), RpcValue::from(4));
+
+        // switching the mode again does not apply anything twice
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
+        assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before + 1);
+    });
+}
+
+#[test]
+fn late_entries_queued_in_replica_mode_are_applied_when_closed_event_is_opened() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        let qxchanges_before = qxchanges_count(&mut client, event_id).await;
+        update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+
+        set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before + 1);
+        let feed = client.call(late_entries_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
+    });
+}

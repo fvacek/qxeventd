@@ -529,38 +529,7 @@ pub(crate) async fn request_handler(
                                 }
                                 let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
                                 check_late_entry_change(&qxsql, &params, &role).await?;
-                                if let Some(qxchange_id) = params.change_id {
-                                    if params.late_entry.is_none() {
-                                        // delete existing record with no changes
-                                        let ok = qxsql.delete_record_with_recchng("qxchanges", qxchange_id.into(), None).await.map_err(anyhow_to_rpc_error)?;
-                                        return Ok(RpcValue::from(ok))
-                                    }
-                                    let qxchange = QxChangeRecordChange {
-                                        data: params.late_entry.map(Data::LateEntry),
-                                        ..Default::default()
-                                    };
-                                    let ok = qxsql.update_record_with_recchng("qxchanges", qxchange_id.into(), &qxchange.to_record(), None).await.map_err(anyhow_to_rpc_error)?;
-                                    Ok(RpcValue::from(ok))
-                                } else {
-                                    let Some((foreign_table, foreign_id)) = params.late_entry.as_ref().map(late_entry_target) else {
-                                        return Err(str_to_rpc_error("Run or Class ID is required"));
-                                    };
-                                    let qxchange = QxChangeRecord {
-                                        stage_id: params.stage_id,
-                                        foreign_table: Some(foreign_table.to_string()),
-                                        foreign_id: Some(foreign_id),
-                                        data_type: "LateEntry".to_string(),
-                                        data: params.late_entry.map(Data::LateEntry),
-                                        user_id: Some(user_id),
-                                        status: qxchange::Status::default(),
-                                        paid: false,
-                                        status_message: None,
-                                        created: chrono::Utc::now().fixed_offset(),
-                                    };
-
-                                    let id = qxsql.create_record_with_recchng("qxchanges", &qxchange.to_record(), None).await.map_err(anyhow_to_rpc_error)?;
-                                    shvproto::to_rpcvalue(&id).map_err(|err| str_to_rpc_error(&err.to_string()))
-                                }
+                                write_late_entry_change(&qxsql, params, user_id, chrono::Utc::now().fixed_offset()).await
                             })
                         },
                         METH_EVENT_CLOSE => m.resolve(escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await, async move || {
@@ -839,6 +808,82 @@ async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId,
         warn!("Failed to send {SIG_LAST_ID_CHNG} signal for event {event_id}: {err}");
     }
     Ok(if update.change_id.is_some() { RpcValue::from(true) } else { RpcValue::from(id) })
+}
+
+/// Writes the late entry change to the master event DB, it has to be checked by [`check_late_entry_change`]
+/// or come from the late entries feed, where it was authorized.
+/// Returns the `qxchanges` ID of a new late entry, whether an existing one was changed or dropped otherwise.
+async fn write_late_entry_change(qxsql: &LocalEventSqlApi, params: LateEntryParams, user_id: String, created: chrono::DateTime<chrono::FixedOffset>) -> Result<RpcValue, RpcError> {
+    if let Some(qxchange_id) = params.change_id {
+        if params.late_entry.is_none() {
+            // delete existing record with no changes
+            let ok = qxsql.delete_record_with_recchng("qxchanges", qxchange_id.into(), None).await.map_err(anyhow_to_rpc_error)?;
+            return Ok(RpcValue::from(ok))
+        }
+        let qxchange = QxChangeRecordChange {
+            data: params.late_entry.map(Data::LateEntry),
+            ..Default::default()
+        };
+        let ok = qxsql.update_record_with_recchng("qxchanges", qxchange_id.into(), &qxchange.to_record(), None).await.map_err(anyhow_to_rpc_error)?;
+        Ok(RpcValue::from(ok))
+    } else {
+        let Some((foreign_table, foreign_id)) = params.late_entry.as_ref().map(late_entry_target) else {
+            return Err(str_to_rpc_error("Run or Class ID is required"));
+        };
+        let qxchange = QxChangeRecord {
+            stage_id: params.stage_id,
+            foreign_table: Some(foreign_table.to_string()),
+            foreign_id: Some(foreign_id),
+            data_type: "LateEntry".to_string(),
+            data: params.late_entry.map(Data::LateEntry),
+            user_id: Some(user_id),
+            status: qxchange::Status::default(),
+            paid: false,
+            status_message: None,
+            created,
+        };
+
+        let id = qxsql.create_record_with_recchng("qxchanges", &qxchange.to_record(), None).await.map_err(anyhow_to_rpc_error)?;
+        shvproto::to_rpcvalue(&id).map_err(|err| str_to_rpc_error(&err.to_string()))
+    }
+}
+
+/// Applies late entry updates queued in the feed in Replica DB mode to the master event DB,
+/// once the event is in Master DB mode. The updates were authorized when they were queued, so they
+/// are applied as they are. Applied updates are trimmed from the feed, the replay stops on a DB error,
+/// so the rest is applied next time. Returns the number of applied updates.
+pub(crate) async fn replay_queued_late_entries(app_state: &SharedAppState, event_id: EventId, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<usize> {
+    let event = State::opened_event(app_state, event_id).await?;
+    // Concurrent replays would apply the same updates twice.
+    let _replay = event.lock_late_entries_replay().await;
+    let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
+    let mut applied = 0;
+    loop {
+        if State::event_db_mode(app_state, event_id).await? != EventDbMode::Master {
+            return Ok(applied);
+        }
+        let updates = {
+            let db = event.use_qefeed_db().await?;
+            qefeed::read_late_entry_updates(&db, 0, qefeed::MAX_READ_RECORDS).await?
+        };
+        if updates.is_empty() {
+            return Ok(applied);
+        }
+        for update in updates {
+            let update_id = update.id;
+            let params = LateEntryParams {
+                stage_id: update.stage_id,
+                change_id: update.change_id,
+                late_entry: update.late_entry,
+                issuer: None,
+            };
+            write_late_entry_change(&qxsql, params, update.user_id, update.created).await
+                .map_err(|err| anyhow::anyhow!("Failed to apply queued late entry update {update_id} of event {event_id}: {err}"))?;
+            applied += 1;
+            let db = event.use_qefeed_db().await?;
+            qefeed::trim_late_entry_updates(&db, update_id).await?;
+        }
+    }
 }
 
 /// Table and id of the run or class the late entry is about.

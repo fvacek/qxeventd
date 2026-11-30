@@ -24,7 +24,7 @@ use shvrpc::rpc::ShvRI;
 use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use smol::{lock::RwLock, channel};
 
-use crate::eventctlnode::{METH_EVENT_DB_MODE, METH_EVENT_IS_OPEN};
+use crate::eventctlnode::{METH_EVENT_DB_MODE, METH_EVENT_IS_OPEN, replay_queued_late_entries};
 use crate::localdbsqlapi::LocalDbSqlApi;
 use crate::eventdb::{import_event_db_file, migrate_event_db};
 use crate::eventsqlapi::LocalEventSqlApi;
@@ -136,6 +136,13 @@ impl State {
         Self::forget_event_record(app_state, event_id).await;
         if matches!(result, Ok(true)) {
             emit_event_db_mode_chng(&rpc_client, event_id, db_mode);
+            if orig_event_record.db_mode == EventDbMode::Replica && db_mode == EventDbMode::Master {
+                // A closed event replays them when it is opened.
+                let is_open = app_state.read().await.open_events.contains_key(&event_id);
+                if is_open {
+                    replay_queued_late_entries_logged(app_state, event_id, &rpc_client).await;
+                }
+            }
             return Ok(true);
         }
         // DB not updated, restore the mount point of the original mode.
@@ -483,8 +490,22 @@ pub(crate) async fn open_event(app_state: SharedAppState, event_id: EventId, rpc
     rpc_client.send_message(message)
         .map_err(|e| anyhow!("Failed to send message {}", e))?;
     emit_event_open_chng(&rpc_client, event_id, true);
+    if event_record.db_mode == EventDbMode::Master {
+        // Late entries queued in Replica DB mode, which were not replayed, because the event was closed.
+        replay_queued_late_entries_logged(&app_state, event_id, &rpc_client).await;
+    }
 
     Ok(event_shv_path)
+}
+
+/// Replays late entries queued in Replica DB mode, see [`replay_queued_late_entries`], errors are logged only,
+/// the rest of the updates is replayed next time the event is opened.
+async fn replay_queued_late_entries_logged(app_state: &SharedAppState, event_id: EventId, rpc_client: &ClientCommandSender) {
+    match replay_queued_late_entries(app_state, event_id, rpc_client).await {
+        Ok(0) => {}
+        Ok(applied) => info!("Event {event_id}: applied {applied} late entries queued in Replica DB mode"),
+        Err(err) => error!("Event {event_id}: failed to apply late entries queued in Replica DB mode: {err}"),
+    }
 }
 
 /// Monitors recchng signals of all remote event DBs mounted under `remote_events_mount_point`
@@ -773,6 +794,8 @@ pub(crate) struct OpenEventCtl {
     /// Do not take the app state lock while holding it: `install_event_db()` closes the event
     /// under the app state write lock, so it would deadlock.
     usage: RwLock<bool>,
+    /// Serializes replays of queued late entries, see [`crate::eventctlnode::replay_queued_late_entries`].
+    late_entries_replay: smol::lock::Mutex<()>,
     // event_config: RwLock<EventConfig>,
 }
 
@@ -798,6 +821,7 @@ impl OpenEventCtl {
             open_at: now,
             touched_at_ms: AtomicI64::new(now.timestamp_millis()),
             usage: RwLock::new(false),
+            late_entries_replay: smol::lock::Mutex::new(()),
             // event_config: RwLock::new(EventConfig::default()),
         }
     }
@@ -828,6 +852,9 @@ impl OpenEventCtl {
         }
         self.touch();
         Ok(EventDbUsage { _usage: usage, db: &self.qefeed_db })
+    }
+    pub async fn lock_late_entries_replay(&self) -> smol::lock::MutexGuard<'_, ()> {
+        self.late_entries_replay.lock().await
     }
     /// Waits for running DB usages, then checkpoints WAL and closes the DB pools.
     async fn close(&self) -> anyhow::Result<()> {

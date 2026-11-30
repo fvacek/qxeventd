@@ -3,6 +3,8 @@
 //! In Replica DB mode the master event DB is in QuickEvent, which can be unreachable at the moment
 //! a late entry is made. Late entry updates are stored in the `lateentries` table instead, and
 //! QuickEvent picks them up through the `eventctl/<id>/lateEntries` node, see [`FeedOp`].
+//! Updates left in the feed when the event is switched to Master DB mode are applied to the
+//! local master DB by qxeventd itself, see [`crate::eventctlnode::replay_queued_late_entries`].
 //!
 //! The table is a record log, like a file it can only be appended. Record IDs are increasing and
 //! never reused, a record with ID `n` is at offset `n - 1`. The last ID is the ID of the last
