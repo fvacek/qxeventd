@@ -282,19 +282,31 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 31100,
         up: |conn| {
-            conn.execute_batch("ALTER TABLE qxchanges RENAME COLUMN change_id TO source_id;
-            CREATE INDEX qxchanges_ix2 ON qxchanges (source, source_id);")?;
+            rename_column_if_exists(conn, "qxchanges", "change_id", "source_id")?;
+            conn.execute_batch("CREATE INDEX IF NOT EXISTS qxchanges_ix2 ON qxchanges (source, source_id)")?;
             Ok(())
         }
     },
 ];
 
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, definition: &str) -> anyhow::Result<()> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE)",
-        [table, column], |row| row.get(0))?;
-    if !exists {
+    if !column_exists(conn, table, column)? {
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?;
+    }
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE)",
+        [table, column], |row| row.get(0))?)
+}
+
+/// Renames `column` to `new_name`, if `column` exists, so a database that already has
+/// the new schema with an older `db.version` (e.g. exported by QuickEvent) can be migrated.
+fn rename_column_if_exists(conn: &Connection, table: &str, column: &str, new_name: &str) -> anyhow::Result<()> {
+    if column_exists(conn, table, column)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} RENAME COLUMN {column} TO {new_name}"))?;
     }
     Ok(())
 }
@@ -389,6 +401,33 @@ mod tests {
         conn.execute_batch("ALTER TABLE qxchanges ADD COLUMN paid boolean NOT NULL DEFAULT 0").unwrap();
         migrate_event_db_connection(&mut conn).unwrap();
         assert_eq!(read_db_version(&conn).unwrap(), latest_db_version());
+    }
+
+    fn qxchanges_has_column(conn: &Connection, column: &str) -> bool {
+        column_exists(conn, "qxchanges", column).unwrap()
+    }
+
+    #[test]
+    fn qxchanges_change_id_is_renamed_to_source_id() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(CREATE_EVENT_DB_SQL).unwrap();
+        conn.execute_batch("INSERT INTO qxchanges (id, source, change_id) VALUES (1, 'qe', 42)").unwrap();
+        migrate_event_db_connection(&mut conn).unwrap();
+        assert!(!qxchanges_has_column(&conn, "change_id"));
+        let source_id: i64 = conn.query_row("SELECT source_id FROM qxchanges WHERE id = 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(source_id, 42);
+        let index: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'qxchanges_ix2'", [], |row| row.get(0)).unwrap();
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn db_with_source_id_at_older_version_is_migrated() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_event_db_connection(&mut conn).unwrap();
+        conn.execute("UPDATE config SET cvalue = '31000' WHERE id = 'db.version'", []).unwrap();
+        migrate_event_db_connection(&mut conn).unwrap();
+        assert_eq!(read_db_version(&conn).unwrap(), latest_db_version());
+        assert!(qxchanges_has_column(&conn, "source_id"));
     }
 
     #[test]
