@@ -1548,11 +1548,11 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
 
         // the master DB is not reachable, the updates are queued
         assert_eq!(update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap(), RpcValue::from(1));
-        let size_chng: Vec<_> = client.signals.iter()
-            .filter(|sig| sig.method() == Some("sizeChng"))
+        let last_id_chng: Vec<_> = client.signals.iter()
+            .filter(|sig| sig.method() == Some("lastIdChng"))
             .map(|sig| (sig.shv_path().unwrap_or_default().to_string(), sig.param().cloned().unwrap_or_else(RpcValue::null)))
             .collect();
-        assert_eq!(size_chng, [(format!("eventctl/{event_id}/lateEntries"), RpcValue::from(1))]);
+        assert_eq!(last_id_chng, [(format!("eventctl/{event_id}/lateEntries"), RpcValue::from(1))]);
         assert_eq!(update_late_entry(&mut client, event_id, &change_entry(2, existing_id, 5), "olga").await.unwrap(), RpcValue::from(true));
         assert_eq!(update_late_entry(&mut client, event_id, &drop_entry(2, existing_id), "eve@example.com").await.unwrap(), RpcValue::from(true));
         assert!(client.broker_requests.is_empty(), "{:?}", client.broker_requests);
@@ -1568,7 +1568,7 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
         let call = async |client: &mut TestClient, method: &str, param: &str| {
             client.call(with_api_token(late_entries_request(event_id, method, param, "qe", AccessLevel::Read), &api_token)).await.unwrap()
         };
-        assert_eq!(call(&mut client, "size", "").await, RpcValue::from(3));
+        assert_eq!(call(&mut client, "lastId", "").await, RpcValue::from(3));
         let records = call(&mut client, "read", "[0,10]").await;
         let records = records.as_list();
         assert_eq!(records.len(), 3);
@@ -1587,13 +1587,13 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
         let res = call(&mut client, "read", "[1,1]").await;
         assert_eq!(res.as_list().iter().map(|r| r.as_map()["id"].as_int()).collect::<Vec<_>>(), [2]);
 
-        // consumed records are trimmed, the size stays
+        // consumed records are trimmed, the last ID stays
         assert_eq!(call(&mut client, "trim", "2").await, RpcValue::from(2));
         let res = call(&mut client, "read", "[0,10]").await;
         assert_eq!(res.as_list().iter().map(|r| r.as_map()["id"].as_int()).collect::<Vec<_>>(), [3]);
-        assert_eq!(call(&mut client, "size", "").await, RpcValue::from(3));
+        assert_eq!(call(&mut client, "lastId", "").await, RpcValue::from(3));
         update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
-        assert_eq!(call(&mut client, "size", "").await, RpcValue::from(4));
+        assert_eq!(call(&mut client, "lastId", "").await, RpcValue::from(4));
     });
 }
 
@@ -1606,11 +1606,11 @@ fn late_entries_feed_access_rights() {
         let res = client.call(request(&format!("eventctl/{event_id}"), "ls", "", "fanda", AccessLevel::Browse)).await.unwrap();
         assert!(res.to_cpon().contains(r#""lateEntries""#), "{}", res.to_cpon());
         let res = client.call(late_entries_request(event_id, "dir", "", "fanda", AccessLevel::Browse)).await.unwrap().to_cpon();
-        for method in ["size", "read", "trim", "sizeChng"] {
+        for method in ["lastId", "read", "trim", "lastIdChng"] {
             assert!(res.contains(&format!(r#""{method}""#)), "{method}: {res}");
         }
 
-        for (method, param) in [("size", ""), ("read", "[0,10]"), ("trim", "0")] {
+        for (method, param) in [("lastId", ""), ("read", "[0,10]"), ("trim", "0")] {
             // neither a competitor nor an organizer member can access the feed
             for user in ["eve@example.com", "olga", "qxanonymous"] {
                 assert_permission_denied(client.call(late_entries_request(event_id, method, param, user, AccessLevel::Read)).await);
@@ -1623,6 +1623,6 @@ fn late_entries_feed_access_rights() {
 
         // the feed is a part of the opened event API
         client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
-        assert_error_contains(client.call(late_entries_request(event_id, "size", "", "fanda", AccessLevel::Read)).await, "not open");
+        assert_error_contains(client.call(late_entries_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await, "not open");
     });
 }

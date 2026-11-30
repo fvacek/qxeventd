@@ -18,7 +18,7 @@ use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
 use crate::qe::EventConfig;
-use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_READ, META_FEED_SIZE, META_FEED_TRIM, SIG_SIZE_CHNG};
+use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
@@ -132,7 +132,7 @@ struct ListEventsResult {
 /// | `eventctl/<id>/config/**` | `set` (Master DB mode only)                               | ✓            | ✓              | Write     | Write                | Write   |
 /// | `eventctl/<id>/pushDb` | `stat`, `size`, `crc`, `sha1`, `read`, `write`, `truncate`, `append`, `commit` | ✓            | ✓ | Service | Service              | Service |
 /// | `eventctl/<id>/pullDb` | `stat`, `size`, `crc`, `sha1`, `read`, `snapshot`            | ✓            | ✓              | ✓         | Service              | Service |
-/// | `eventctl/<id>/lateEntries` | `size`, `read`, `trim`                                  | ✓            | ✓              | Service   | Service              | Service |
+/// | `eventctl/<id>/lateEntries` | `lastId`, `read`, `trim`                                | ✓            | ✓              | Service   | Service              | Service |
 ///
 /// ¹ Only the caller's own pending late entries can be changed.
 ///
@@ -724,7 +724,7 @@ pub(crate) async fn request_handler(
         }
         EventCtlNode::LateEntriesNode(event_id) => {
             const LATE_ENTRIES_FEED_NODE_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR, META_METHOD_LS, META_FEED_SIZE, META_FEED_READ, META_FEED_TRIM,
+                META_METHOD_DIR, META_METHOD_LS, META_FEED_LAST_ID, META_FEED_READ, META_FEED_TRIM,
             ];
             let methods = LATE_ENTRIES_FEED_NODE_METHODS;
             match Method::from_request(&rq) {
@@ -741,7 +741,7 @@ pub(crate) async fn request_handler(
                         let event = State::opened_event(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
                         let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
                         let result = match op {
-                            FeedOp::Size => qefeed::late_entries_size(&db).await.map(RpcValue::from),
+                            FeedOp::LastId => qefeed::late_entries_last_id(&db).await.map(RpcValue::from),
                             FeedOp::Read { offset, count } => qefeed::read_late_entry_updates(&db, offset, count).await
                                 .map(|updates| updates.iter().map(LateEntryUpdate::to_rpcvalue).collect::<Vec<_>>().into()),
                             FeedOp::Trim { offset } => qefeed::trim_late_entry_updates(&db, offset).await.map(RpcValue::from),
@@ -833,10 +833,10 @@ async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId,
     let event = State::opened_event(app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
     let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
     let id = qefeed::append_late_entry_update(&db, &update).await.map_err(anyhow_to_rpc_error)?;
-    let message = RpcMessage::new_signal_with_source(format!("eventctl/{event_id}/lateEntries"), SIG_SIZE_CHNG, qefeed::METH_SIZE)
+    let message = RpcMessage::new_signal_with_source(format!("eventctl/{event_id}/lateEntries"), SIG_LAST_ID_CHNG, qefeed::METH_LAST_ID)
         .with_param(id);
     if let Err(err) = client_cmd_tx.send_message(message) {
-        warn!("Failed to send {SIG_SIZE_CHNG} signal for event {event_id}: {err}");
+        warn!("Failed to send {SIG_LAST_ID_CHNG} signal for event {event_id}: {err}");
     }
     Ok(if update.change_id.is_some() { RpcValue::from(true) } else { RpcValue::from(id) })
 }

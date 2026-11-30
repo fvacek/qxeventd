@@ -5,8 +5,9 @@
 //! QuickEvent picks them up through the `eventctl/<id>/lateEntries` node, see [`FeedOp`].
 //!
 //! The table is a record log, like a file it can only be appended. Record IDs are increasing and
-//! never reused, a record with ID `n` is at offset `n - 1`, so the log size is the ID of the last
-//! record ever appended. A consumer reads records from its offset and trims the consumed ones.
+//! never reused, a record with ID `n` is at offset `n - 1`. The last ID is the ID of the last
+//! record ever appended, it is not the number of records available, because trimmed records are gone.
+//! A consumer reads records from its offset and trims the consumed ones.
 
 use std::path::Path;
 
@@ -90,7 +91,7 @@ pub async fn append_late_entry_update(db: &Pool, update: &LateEntryUpdate) -> an
 }
 
 /// ID of the last record ever appended, 0 if there is none.
-pub async fn late_entries_size(db: &Pool) -> anyhow::Result<i64> {
+pub async fn late_entries_last_id(db: &Pool) -> anyhow::Result<i64> {
     let size = db.conn(|conn| {
         conn.query_row("SELECT seq FROM sqlite_sequence WHERE name = ?1", [LATE_ENTRIES_TABLE], |row| row.get::<_, i64>(0)).optional()
     }).await?;
@@ -128,24 +129,24 @@ pub async fn read_late_entry_updates(db: &Pool, offset: i64, count: i64) -> anyh
 }
 
 /// Removes records up to `offset` (with ID not greater than `offset`), returns the number of removed records.
-/// The size is not changed, IDs of removed records are not reused.
+/// The last ID is not changed, IDs of removed records are not reused.
 pub async fn trim_late_entry_updates(db: &Pool, offset: i64) -> anyhow::Result<i64> {
     let removed = db.conn(move |conn| conn.execute("DELETE FROM lateentries WHERE id <= ?1", [offset])).await?;
     Ok(removed as i64)
 }
 
-pub const METH_SIZE: &str = "size";
+pub const METH_LAST_ID: &str = "lastId";
 pub const METH_READ: &str = "read";
 pub const METH_TRIM: &str = "trim";
-pub const SIG_SIZE_CHNG: &str = "sizeChng";
+pub const SIG_LAST_ID_CHNG: &str = "lastIdChng";
 
-pub const SIZE_RESULT: &str = "i(0,)";
+pub const LAST_ID_RESULT: &str = "i(0,)";
 pub const READ_PARAM: &str = "[i(0,):offset,i(0,):count]";
 pub const TRIM_PARAM: &str = "i(0,)";
 
-pub const META_FEED_SIZE: MetaMethod = MetaMethod::new_static(
-    METH_SIZE, Flags::IsGetter.union(Flags::UserIDRequired), AccessLevel::Service, "n", SIZE_RESULT,
-    &[(SIG_SIZE_CHNG, Some(SIZE_RESULT))], "",
+pub const META_FEED_LAST_ID: MetaMethod = MetaMethod::new_static(
+    METH_LAST_ID, Flags::IsGetter.union(Flags::UserIDRequired), AccessLevel::Service, "n", LAST_ID_RESULT,
+    &[(SIG_LAST_ID_CHNG, Some(LAST_ID_RESULT))], "",
 );
 pub const META_FEED_READ: MetaMethod = MetaMethod::new_static(
     METH_READ, Flags::LargeResultHint.union(Flags::UserIDRequired), AccessLevel::Service, READ_PARAM,
@@ -158,7 +159,7 @@ pub const META_FEED_TRIM: MetaMethod = MetaMethod::new_static(
 /// Operation of a record log node, the record oriented counterpart of [`crate::filenode::FileOp`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum FeedOp {
-    Size,
+    LastId,
     Read { offset: i64, count: i64 },
     Trim { offset: i64 },
 }
@@ -167,7 +168,7 @@ impl FeedOp {
     /// Returns `None` if `method` is not a record log node method.
     pub fn from_request(method: &str, param: &RpcValue) -> Option<anyhow::Result<Self>> {
         Some(match method {
-            METH_SIZE => Ok(Self::Size),
+            METH_LAST_ID => Ok(Self::LastId),
             METH_READ => Self::parse_read(param),
             METH_TRIM => non_negative("trim offset", param).map(|offset| Self::Trim { offset }),
             _ => return None,
@@ -223,14 +224,14 @@ mod tests {
         smol::block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let db = open_qefeed_db(&dir.path().join("1/qefeed.sqlite").to_string_lossy()).await.unwrap();
-            assert_eq!(late_entries_size(&db).await.unwrap(), 0);
+            assert_eq!(late_entries_last_id(&db).await.unwrap(), 0);
             assert!(read_late_entry_updates(&db, 0, 10).await.unwrap().is_empty());
 
             let updates = [update(None, Some(new_entry(5))), update(Some(7), Some(new_entry(5))), update(Some(7), None)];
             for (ix, update) in updates.iter().enumerate() {
                 assert_eq!(append_late_entry_update(&db, update).await.unwrap(), ix as i64 + 1);
             }
-            assert_eq!(late_entries_size(&db).await.unwrap(), 3);
+            assert_eq!(late_entries_last_id(&db).await.unwrap(), 3);
 
             let read = read_late_entry_updates(&db, 0, 10).await.unwrap();
             let expected: Vec<_> = updates.iter().enumerate().map(|(ix, u)| LateEntryUpdate { id: ix as i64 + 1, ..u.clone() }).collect();
@@ -238,17 +239,17 @@ mod tests {
             assert_eq!(read_late_entry_updates(&db, 1, 1).await.unwrap(), expected[1..2]);
             assert!(read_late_entry_updates(&db, 3, 10).await.unwrap().is_empty());
 
-            // trimmed records are gone, but the size and IDs stay
+            // trimmed records are gone, but the last ID and IDs stay
             assert_eq!(trim_late_entry_updates(&db, 2).await.unwrap(), 2);
             assert_eq!(read_late_entry_updates(&db, 0, 10).await.unwrap(), expected[2..]);
             assert_eq!(trim_late_entry_updates(&db, 3).await.unwrap(), 1);
-            assert_eq!(late_entries_size(&db).await.unwrap(), 3);
+            assert_eq!(late_entries_last_id(&db).await.unwrap(), 3);
             assert_eq!(append_late_entry_update(&db, &updates[0]).await.unwrap(), 4);
             db.close().await.unwrap();
 
             // migration of an existing DB keeps the records
             let db = open_qefeed_db(&dir.path().join("1/qefeed.sqlite").to_string_lossy()).await.unwrap();
-            assert_eq!(late_entries_size(&db).await.unwrap(), 4);
+            assert_eq!(late_entries_last_id(&db).await.unwrap(), 4);
             assert_eq!(read_late_entry_updates(&db, 0, 10).await.unwrap().len(), 1);
         });
     }
@@ -259,7 +260,7 @@ mod tests {
             let param = if param.is_empty() { RpcValue::null() } else { RpcValue::from_cpon(param).unwrap() };
             FeedOp::from_request(method, &param).expect("feed method")
         };
-        assert_eq!(op(METH_SIZE, "").unwrap(), FeedOp::Size);
+        assert_eq!(op(METH_LAST_ID, "").unwrap(), FeedOp::LastId);
         assert_eq!(op(METH_READ, "[1,2]").unwrap(), FeedOp::Read { offset: 1, count: 2 });
         assert_eq!(op(METH_TRIM, "3").unwrap(), FeedOp::Trim { offset: 3 });
         for (method, param) in [(METH_READ, ""), (METH_READ, "[1]"), (METH_READ, "[-1,2]"), (METH_READ, "[1,-2]"), (METH_TRIM, ""), (METH_TRIM, "-1")] {

@@ -279,6 +279,14 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         }
     },
+    Migration {
+        version: 31100,
+        up: |conn| {
+            conn.execute_batch("ALTER TABLE qxchanges RENAME COLUMN change_id TO source_id;
+            CREATE INDEX qxchanges_ix2 ON qxchanges (source, source_id);")?;
+            Ok(())
+        }
+    },
 ];
 
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, definition: &str) -> anyhow::Result<()> {
