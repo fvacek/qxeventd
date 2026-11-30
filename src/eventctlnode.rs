@@ -241,7 +241,8 @@ pub(crate) async fn request_handler(
                 META_METHOD_DIR,
                 META_METHOD_LS,
                 MetaMethod::new_static(
-                    METH_CREATE_EVENT, Flags::None, AccessLevel::Write, CreateEventParam::RPC_TYPE_STR, CreateEventResult::RPC_TYPE_STR, &[], "",
+                    // the caller owns the created event, only a user with Service access can create one for somebody else
+                    METH_CREATE_EVENT, Flags::UserIDRequired, AccessLevel::Write, CreateEventParam::RPC_TYPE_STR, CreateEventResult::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
                     METH_OPEN_EVENT, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, OpenEventResult::RPC_TYPE_STR, &[], "",
@@ -284,7 +285,13 @@ pub(crate) async fn request_handler(
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let (event_id, api_token) = State::create_event(&app_state, p.owner, client_cmd_tx.clone()).await
+                                let owner = if is_admin(&rq) {
+                                    p.owner
+                                } else {
+                                    sanitize_user_id(&rq).map(str::to_string)
+                                        .ok_or_else(|| str_to_rpc_error("user id is required"))?
+                                };
+                                let (event_id, api_token) = State::create_event(&app_state, owner, client_cmd_tx.clone()).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(CreateEventResult { event_id, api_token }.to_rpcvalue())
                             })
@@ -392,7 +399,8 @@ pub(crate) async fn request_handler(
                     METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
                 ),
                 MetaMethod::new_static(
-                    METH_EVENT_CLOSE, Flags::None, AccessLevel::Read, "",  "", &[], "",
+                    // only event organizers or a user with Service access can close the event
+                    METH_EVENT_CLOSE, Flags::UserIDRequired, AccessLevel::Service, "",  "", &[], "",
                 ),
                 MetaMethod::new_static(
                     METH_EVENT_IS_OPEN, Flags::IsGetter, AccessLevel::Read, "", bool::RPC_TYPE_STR,
@@ -476,7 +484,7 @@ pub(crate) async fn request_handler(
                                 }
                             })
                         },
-                        METH_EVENT_CLOSE => m.resolve(EVENTCTL_NODE_METHODS, async move || {
+                        METH_EVENT_CLOSE => m.resolve(escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await, async move || {
                             let res = State::close_event(&app_state, event_id, client_cmd_tx.clone()).await;
                             res.map_err(anyhow_to_rpc_error)
                         }),

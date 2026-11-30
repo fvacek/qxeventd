@@ -242,6 +242,45 @@ fn open_and_close_event_emit_is_open_chng() {
 }
 
 #[test]
+fn created_event_is_owned_by_caller() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let create = |owner: &str, user: &str, access: AccessLevel| request("eventctl", "createEvent", &format!(r#"{{"owner":"{owner}"}}"#), user, access);
+        let owner_of = async |client: &mut TestClient, event_id: i64| client.call(request("eventctl", "listEvents", "", "eve", AccessLevel::Read)).await.unwrap()
+            .as_list().iter().find(|e| e.as_map()["id"].as_int() == event_id).unwrap().as_map()["owner"].as_str().to_string();
+
+        // somebody else as owner is ignored
+        let event_id = client.call(create("fanda", "eve", AccessLevel::Write)).await.unwrap().as_map()["event_id"].as_int();
+        assert_eq!(owner_of(&mut client, event_id).await, "eve");
+
+        // admin can create an event for somebody else
+        let event_id = client.call(create("fanda", "admin", AccessLevel::Service)).await.unwrap().as_map()["event_id"].as_int();
+        assert_eq!(owner_of(&mut client, event_id).await, "fanda");
+    });
+}
+
+#[test]
+fn only_organizers_can_close_event() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.unwrap();
+        let open = request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
+        let close = |user: &str| request(&format!("eventctl/{event_id}"), "close", "", user, AccessLevel::Read);
+
+        client.call(open.clone()).await.unwrap();
+        assert_permission_denied(client.call(close("eve")).await);
+        assert!(is_open(&mut client, event_id).await);
+
+        client.call(close("olga")).await.expect("organizer closes");
+        assert!(!is_open(&mut client, event_id).await);
+        client.call(open.clone()).await.unwrap();
+        client.call(with_api_token(close("eve"), &api_token)).await.expect("API token holder closes");
+        assert!(!is_open(&mut client, event_id).await);
+    });
+}
+
+#[test]
 fn delete_event() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
