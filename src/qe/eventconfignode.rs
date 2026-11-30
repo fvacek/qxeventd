@@ -5,7 +5,7 @@ use shvproto::{RpcValue, Value};
 use shvrpc::{RpcMessage, metamethod::{AccessLevel, Flags, MetaMethod}};
 
 use super::{EventConfig, KEY_COUNTRY, KEY_CURRENT_STAGE, KEY_DATE, KEY_DIRECTOR, KEY_MAIN_REFEREE, KEY_NAME, KEY_PLACE, KEY_STAGE_COUNT, KEY_TIME, normalize_date, normalize_time, stage_start_date_time_key};
-use crate::eventctlnode::{escalate_event_owner_rights, sanitize_user_id};
+use crate::eventctlnode::{escalate_owner_or_api_token_rights, sanitize_user_id};
 use crate::eventsqlapi::LocalEventSqlApi;
 use crate::rpctype::RpcTypeStr;
 use crate::rpcvalueext::RpcValueExt;
@@ -35,7 +35,7 @@ macro_rules! value_node_methods {
                 METH_GET, Flags::IsGetter, AccessLevel::Read, "", $type, &[(SIG_CHNG, Some($type))], "",
             ),
             MetaMethod::new_static(
-                // user with Write access or event organizer can change the event config
+                // user with Write access, the event owner or the API token holder (QuickEvent) can change the event config
                 METH_SET, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Write, $type, "", &[], "",
             ),
         ]
@@ -237,7 +237,7 @@ pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: Event
             match method {
                 METH_GET => m.resolve(methods, async move || Ok(node.get(&config))),
                 METH_SET => {
-                    let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods).await;
+                    let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods).await;
                     let issuer = sanitize_user_id(&rq).map(str::to_owned);
                     m.resolve(rights, async move || {
                         let db_mode = State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;

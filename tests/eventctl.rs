@@ -125,15 +125,16 @@ async fn read_event_record(client: &mut TestClient, event_id: i64, user: &str) -
 const MEMBERS: &str = r#"{"members":{"olga":"Organizer"}}"#;
 
 #[test]
-fn organizer_member_cannot_read_api_token() {
+fn organizer_member_cannot_read_event_record() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
-        let (event_id, _api_token) = create_event(&mut client, "fanda").await;
+        let (event_id, api_token) = create_event(&mut client, "fanda").await;
         update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.expect("owner sets members");
 
-        let res = read_event_record(&mut client, event_id, "olga").await.expect("organizer can read event record");
-        assert_eq!(res.as_map()["owner"].as_str(), "fanda");
-        assert_eq!(res.as_map()["api_token"].as_str(), "");
+        assert_permission_denied(read_event_record(&mut client, event_id, "olga").await);
+        let rq = request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
+        let res = client.call(with_api_token(rq, &api_token)).await.expect("API token holder reads event record");
+        assert_eq!(res.as_map()["api_token"].as_str(), api_token);
     });
 }
 
@@ -153,10 +154,17 @@ fn only_owner_can_edit_event() {
         assert_permission_denied(client.call(with_api_token(rq, &api_token)).await);
         let set_db_mode = |user: &str| request(&format!("eventctl/{event_id}"), "setEventDbMode", r#""ReadOnly""#, user, AccessLevel::Read);
         assert_permission_denied(client.call(set_db_mode("olga")).await);
+        // neither is one with invalid api token, the method is not even resolved then
+        client.call(with_api_token(set_db_mode("eve"), "invalid")).await.expect_err("invalid api token cannot set DB mode");
 
         let res = read_event_record(&mut client, event_id, "fanda").await.unwrap();
         assert_eq!(res.as_map()["name"].as_str(), "Cup");
         assert_eq!(res.as_map()["db_mode"].as_str(), "Archived");
+
+        // the API token holder (QuickEvent) can change the DB mode
+        client.call(with_api_token(set_db_mode("qe"), &api_token)).await.expect("API token holder sets DB mode");
+        let res = read_event_record(&mut client, event_id, "fanda").await.unwrap();
+        assert_eq!(res.as_map()["db_mode"].as_str(), "ReadOnly");
 
         // admin can edit
         let rq = request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{{"name":"Admin Cup"}}}}"#), "admin", AccessLevel::Service);
@@ -260,7 +268,7 @@ fn created_event_is_owned_by_caller() {
 }
 
 #[test]
-fn only_organizers_can_close_event() {
+fn only_owner_or_api_token_holder_can_close_event() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (event_id, api_token) = create_event_with_own_db(&mut client, "fanda").await;
@@ -270,9 +278,10 @@ fn only_organizers_can_close_event() {
 
         client.call(open.clone()).await.unwrap();
         assert_permission_denied(client.call(close("eve")).await);
+        assert_permission_denied(client.call(close("olga")).await);
         assert!(is_open(&mut client, event_id).await);
 
-        client.call(close("olga")).await.expect("organizer closes");
+        client.call(close("fanda")).await.expect("owner closes");
         assert!(!is_open(&mut client, event_id).await);
         client.call(open.clone()).await.unwrap();
         client.call(with_api_token(close("eve"), &api_token)).await.expect("API token holder closes");
@@ -654,9 +663,10 @@ fn push_db_access_rights() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (event_id, api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.unwrap();
         let data = || RpcValue::from(&b"data"[..]);
 
-        // stranger with Read access is not allowed
+        // neither stranger nor organizer member with Read access is allowed
         for (method, param) in [
             ("stat", RpcValue::null()),
             ("size", RpcValue::null()),
@@ -668,7 +678,8 @@ fn push_db_access_rights() {
             ("append", data()),
             ("commit", sha1_of(b"eve")),
         ] {
-            assert_permission_denied(client.call(push_db_request(event_id, method, param, "eve", AccessLevel::Read)).await);
+            assert_permission_denied(client.call(push_db_request(event_id, method, param.clone(), "eve", AccessLevel::Read)).await);
+            assert_permission_denied(client.call(push_db_request(event_id, method, param, "olga", AccessLevel::Read)).await);
         }
 
         // neither is one with invalid api token, the method is not even resolved then
@@ -1258,7 +1269,8 @@ fn set_event_db_mode_of_missing_event_fails() {
 fn event_config_node_get_set() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
-        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        let (event_id, api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.unwrap();
         client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
 
         let res = client.call(request(&format!("eventctl/{event_id}"), "ls", "", "fanda", AccessLevel::Browse)).await.unwrap();
@@ -1299,8 +1311,12 @@ fn event_config_node_get_set() {
         assert!(err.message.contains("Master DB mode"), "{err}");
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
 
-        // stranger with Read access cannot set, owner can
+        // neither stranger nor organizer member with Read access can set, owner and API token holder can
         assert_permission_denied(client.call(request(&name, "set", r#""hacked""#, "eve", AccessLevel::Read)).await);
+        assert_permission_denied(client.call(request(&name, "set", r#""hacked""#, "olga", AccessLevel::Read)).await);
+        client.call(with_api_token(request(&name, "set", r#""By QE""#, "eve", AccessLevel::Read), &api_token)).await
+            .expect("API token holder sets config");
+        assert_eq!(get(&mut client, "name").await, RpcValue::from("By QE"));
         client.signals.clear();
         set(&mut client, "name", r#""Renamed""#).await.unwrap();
         assert_eq!(get(&mut client, "name").await, RpcValue::from("Renamed"));
@@ -1462,12 +1478,12 @@ fn late_entry_only_for_stages_not_run_yet() {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
 
-        update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve").await.expect("current stage");
-        update_late_entry(&mut client, event_id, &new_entry(3, 5), "eve").await.expect("next stage");
-        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(1, 5), "eve").await, "cannot be changed");
+        update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.expect("current stage");
+        update_late_entry(&mut client, event_id, &new_entry(3, 5), "eve@example.com").await.expect("next stage");
+        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(1, 5), "eve@example.com").await, "cannot be changed");
         assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(1, 5), "olga").await, "cannot be changed");
-        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(4, 5), "eve").await, "does not exist");
-        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(0, 5), "eve").await, "does not exist");
+        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(4, 5), "eve@example.com").await, "does not exist");
+        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(0, 5), "eve@example.com").await, "does not exist");
     });
 }
 
@@ -1476,30 +1492,34 @@ fn late_entry_changed_only_by_author_or_organizer_while_pending() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
-        let id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve").await.unwrap().as_int();
+        let id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap().as_int();
 
-        // other users cannot change or drop it, a banned one cannot even make one
-        assert_permission_denied(update_late_entry(&mut client, event_id, &change_entry(2, id, 5), "mallory").await);
-        assert_permission_denied(update_late_entry(&mut client, event_id, &drop_entry(2, id), "mallory").await);
+        // other users cannot change or drop it, a banned or anonymous one cannot even make one
+        assert_permission_denied(update_late_entry(&mut client, event_id, &new_entry(2, 5), "qxanonymous").await);
+        assert_permission_denied(update_late_entry(&mut client, event_id, &new_entry(2, 5), "qxanonymous:qxbroker").await);
+        assert_permission_denied(update_late_entry(&mut client, event_id, &change_entry(2, id, 5), "mallory@example.com").await);
+        assert_permission_denied(update_late_entry(&mut client, event_id, &drop_entry(2, id), "mallory@example.com").await);
         assert_permission_denied(update_late_entry(&mut client, event_id, &new_entry(2, 5), "bob").await);
 
         // the author and organizers can, but not to another run or class
-        update_late_entry(&mut client, event_id, &change_entry(2, id, 5), "eve").await.expect("author changes");
+        update_late_entry(&mut client, event_id, &change_entry(2, id, 5), "eve@example.com").await.expect("author changes");
         update_late_entry(&mut client, event_id, &change_entry(2, id, 5), "olga").await.expect("organizer changes");
-        assert_error_contains(update_late_entry(&mut client, event_id, &change_entry(2, id, 6), "eve").await, "another run or class");
-        assert_error_contains(update_late_entry(&mut client, event_id, &drop_entry(2, 999), "eve").await, "does not exist");
+        assert_error_contains(update_late_entry(&mut client, event_id, &change_entry(2, id, 6), "eve@example.com").await, "another run or class");
+        assert_error_contains(update_late_entry(&mut client, event_id, &drop_entry(2, 999), "eve@example.com").await, "does not exist");
 
         // a resolved one cannot be changed by anybody
         let path = format!("eventctl/{event_id}/sql");
+        // a logged-in competitor has no organizer rights
+        assert_permission_denied(client.call(request(&path, "exec", &format!(r#"["UPDATE qxchanges SET status = 'Accepted' WHERE id = {id}",{{}}]"#), "eve@example.com", AccessLevel::Read)).await);
         client.call(request(&path, "exec", &format!(r#"["UPDATE qxchanges SET status = 'Accepted' WHERE id = {id}",{{}}]"#), "fanda", AccessLevel::Read)).await.unwrap();
-        for user in ["eve", "olga"] {
+        for user in ["eve@example.com", "olga"] {
             assert_error_contains(update_late_entry(&mut client, event_id, &change_entry(2, id, 5), user).await, "pending");
             assert_error_contains(update_late_entry(&mut client, event_id, &drop_entry(2, id), user).await, "pending");
         }
 
         // the author can drop their pending one
-        let id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve").await.unwrap().as_int();
-        let res = update_late_entry(&mut client, event_id, &drop_entry(2, id), "eve").await.expect("author drops");
+        let id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap().as_int();
+        let res = update_late_entry(&mut client, event_id, &drop_entry(2, id), "eve@example.com").await.expect("author drops");
         assert_eq!(res, RpcValue::from(true));
     });
 }

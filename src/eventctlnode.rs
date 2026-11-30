@@ -83,6 +83,12 @@ pub(crate) fn sanitize_user_id(rq: &RpcMessage) -> Option<&str> {
     rq.user_id().map(|user_id| user_id.split(':').next().unwrap_or(user_id))
 }
 
+/// The e-mail of a logged-in user, they log in with an e-mail user name (`<email>:<broker>`),
+/// an anonymous user with any other (e.g. `qxanonymous:<broker>`).
+fn logged_in_email(user_id: &str) -> Option<&str> {
+    user_id.contains('@').then_some(user_id)
+}
+
 pub const QX_API_TOKEN: &str = "qx_api_token";
 
 pub const METH_EVENT_DB_MODE: &str = "eventDbMode";
@@ -101,15 +107,64 @@ struct ListEventsResult {
 }
 
 /// The caller's role in an event, it decides the event specific rights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Methods enabled for each role: ✓ means callable with `Read` access, `Write`/`Service` means
+/// the caller needs that access level, ✗ means never. A caller without a role (banned member,
+/// API token of another event, unknown event) cannot call any `UserIDRequired` method,
+/// which is every method below without ✓ in the `Other` column, except `createEvent`.
+///
+/// | Node                | Method                                                          | Owner, Admin | ApiTokenHolder | Organizer | LoggedInCompetitor   | Other   |
+/// |---------------------|-----------------------------------------------------------------|--------------|----------------|-----------|----------------------|---------|
+/// | `eventctl`          | `listEvents`, `eventData`, `openEvent`, `openEventApiKey`       | ✓            | ✓              | ✓         | ✓                    | ✓       |
+/// | `eventctl`          | `createEvent` (the caller becomes the owner)                    | Write        | Write          | Write     | Write                | Write   |
+/// | `eventctl`          | `readEventRecord`                                               | ✓            | ✓              | Service   | Service              | Service |
+/// | `eventctl`          | `updateEventRecord`                                             | ✓            | Service        | Service   | Service              | Service |
+/// | `eventctl`          | `deleteEvent`                                                   | ✓            | ✗              | ✗         | ✗                    | ✗       |
+/// | `eventctl/<id>`     | `status`, `isOpen`, `eventDbMode`                               | ✓            | ✓              | ✓         | ✓                    | ✓       |
+/// | `eventctl/<id>`     | `updateLateEntry`                                               | ✓            | ✓              | ✓         | ✓ ¹                  | ✗       |
+/// | `eventctl/<id>`     | `close`                                                         | ✓            | ✓              | Service   | Service              | Service |
+/// | `eventctl/<id>`     | `setEventDbMode`                                                | ✓            | ✓              | Service   | Service              | Service |
+/// | `eventctl/<id>/sql` | `query`, `read`                                                 | ✓            | ✓              | ✓         | ✓                    | ✓       |
+/// | `eventctl/<id>/sql` | `exec`, `create`, `update`, `delete`                            | ✓            | ✓              | ✓         | Write                | Write   |
+/// | `eventctl/<id>/config/**` | `get`                                                     | ✓            | ✓              | ✓         | ✓                    | ✓       |
+/// | `eventctl/<id>/config/**` | `set` (Master DB mode only)                               | ✓            | ✓              | Write     | Write                | Write   |
+/// | `eventctl/<id>/pushDb` | `stat`, `size`, `crc`, `sha1`, `read`, `write`, `truncate`, `append`, `commit` | ✓            | ✓ | Service | Service              | Service |
+/// | `eventctl/<id>/pullDb` | `stat`, `size`, `crc`, `sha1`, `read`, `snapshot`            | ✓            | ✓              | ✓         | Service              | Service |
+///
+/// ¹ Only the caller's own pending late entries can be changed.
+///
+/// A logged-in competitor is a user logged in with an e-mail (`<email>:<broker>`),
+/// `Other` is an anonymous one (e.g. `qxanonymous:<broker>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EventRole {
-    /// The event record's `owner`, or a caller with Service access (admin).
-    /// Only they can edit the event record, read the API token and delete the event.
-    Owner,
-    /// An `Organizer` member, or a caller with a valid `qx_api_token` (e.g. QuickEvent).
-    Organizer,
-    /// Anybody else.
+    /// A caller with Service access, who is not the owner, with their user ID if any.
+    /// Has the same rights as the owner.
+    Admin(Option<String>),
+    /// The event record's `owner` with their user ID.
+    /// Only the owner and an admin can edit the event record and delete the event.
+    Owner(String),
+    /// A caller with a valid `qx_api_token` (e.g. QuickEvent), who is not the owner.
+    /// Has the organizer rights, plus reading the event record, closing the event, changing the event DB mode
+    /// and config, and pushing the event DB.
+    ApiTokenHolder,
+    /// An `Organizer` member with their user ID, can write to the event DB and manage late entries.
+    Organizer(String),
+    /// A user logged in with `email`, can make late entries and change own pending ones.
+    LoggedInCompetitor(String),
+    /// Anybody else (anonymous user), cannot make late entries.
     Other,
+}
+
+impl EventRole {
+    /// The user ID carried by the role, `ApiTokenHolder` (e.g. QuickEvent) does not carry one,
+    /// an `Admin` may call without it.
+    fn user_id(&self) -> Option<&str> {
+        match self {
+            EventRole::Owner(user_id) | EventRole::Organizer(user_id) | EventRole::LoggedInCompetitor(user_id) => Some(user_id),
+            EventRole::Admin(user_id) => user_id.as_deref(),
+            EventRole::ApiTokenHolder | EventRole::Other => None,
+        }
+    }
 }
 
 fn is_admin(rq: &RpcMessage) -> bool {
@@ -144,19 +199,25 @@ pub(crate) async fn caller_event_role(rq: &RpcMessage, app_state: &SharedAppStat
         None => false,
     };
 
-    // 4. The owner has all rights, organizers the event management ones.
-    if is_admin(rq) || user_id.is_some_and(|u| u == event_record.owner) {
-        Some(EventRole::Owner)
-    } else if valid_api_token || user_role == Some(&Role::Organizer) {
-        Some(EventRole::Organizer)
+    // 4. The owner and admins have all rights, organizers the event management ones.
+    if let Some(user_id) = user_id.filter(|&u| u == event_record.owner) {
+        Some(EventRole::Owner(user_id.to_string()))
+    } else if is_admin(rq) {
+        Some(EventRole::Admin(user_id.map(str::to_string)))
+    } else if valid_api_token {
+        Some(EventRole::ApiTokenHolder)
+    } else if let (Some(user_id), Some(Role::Organizer)) = (user_id, user_role) {
+        Some(EventRole::Organizer(user_id.to_string()))
+    } else if let Some(email) = user_id.and_then(logged_in_email) {
+        Some(EventRole::LoggedInCompetitor(email.to_string()))
     } else {
         Some(EventRole::Other)
     }
 }
 
-/// Rights to call `method_name` for a caller with `role`: the owner and organizers need Read access only,
+/// Rights to call `method_name` for a caller with `role`: the owner, API token holder and organizers need Read access only,
 /// others the method's own access level, nobody when the role is `None`.
-fn method_rights_for_role(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
+fn method_access_level_for_role(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
     let Some(mm) = methods.iter().find(|&m| m.name == method_name) else {
         warn!("Unknown method: {method_name}");
         return vec![];
@@ -167,7 +228,7 @@ fn method_rights_for_role(method_name: &str, methods: &'static [MetaMethod], rol
     let Some(role) = role else {
         return vec![];
     };
-    let called_by_event_organizer = role != EventRole::Other;
+    let called_by_event_organizer = matches!(role, EventRole::Owner(_) | EventRole::Admin(_) | EventRole::ApiTokenHolder | EventRole::Organizer(_));
     if !called_by_event_organizer {
         warn!("Method: {method_name} not called by event organizer");
     }
@@ -184,24 +245,42 @@ fn method_rights_for_role(method_name: &str, methods: &'static [MetaMethod], rol
     ]
 }
 
-pub(crate) async fn escalate_event_owner_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
+/// The caller's role, looked up only when `method_name` needs it (is `UserIDRequired`).
+async fn method_caller_role(rq: &RpcMessage, app_state: &SharedAppState, event_id: Option<EventId>, method_name: &str, methods: &'static [MetaMethod]) -> Option<EventRole> {
     let needs_role = methods.iter().any(|m| m.name == method_name && m.flags.contains(Flags::UserIDRequired));
-    let role = match event_id {
-        Some(event_id) if needs_role => caller_event_role(rq, &app_state, event_id).await,
+    match event_id {
+        Some(event_id) if needs_role => caller_event_role(rq, app_state, event_id).await,
         None if needs_role => {
             warn!("Event id not provided for method: {method_name}");
             None
         }
         _ => None,
-    };
-    method_rights_for_role(&method_name, methods, role)
+    }
 }
 
-/// Rights to call an owner-only method: organizers count as anybody else, so only the owner
+pub(crate) async fn escalate_event_owner_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
+    let role = method_caller_role(rq, &app_state, event_id, &method_name, methods).await;
+    method_access_level_for_role(&method_name, methods, role)
+}
+
+/// Like [`escalate_event_owner_rights`], but organizer members count as anybody else.
+pub(crate) async fn escalate_owner_or_api_token_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
+    let role = method_caller_role(rq, &app_state, event_id, &method_name, methods).await;
+    owner_or_api_token_method_rights(&method_name, methods, role)
+}
+
+/// Rights to call an owner-only method: API token holders and organizers count as anybody else, so only the owner
 /// (or a caller with the method's own access level, Service) can call it.
 fn owner_only_method_rights(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
-    let role = role.map(|role| if role == EventRole::Organizer { EventRole::Other } else { role });
-    method_rights_for_role(method_name, methods, role)
+    let role = role.map(|role| if matches!(role, EventRole::ApiTokenHolder | EventRole::Organizer(_)) { EventRole::Other } else { role });
+    method_access_level_for_role(method_name, methods, role)
+}
+
+/// Rights to call a method reserved to the owner and the API token holder (QuickEvent):
+/// organizer members count as anybody else.
+fn owner_or_api_token_method_rights(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
+    let role = role.map(|role| if matches!(role, EventRole::Organizer(_)) { EventRole::Other } else { role });
+    method_access_level_for_role(method_name, methods, role)
 }
 
 fn permission_denied(msg: &str) -> RpcError {
@@ -251,7 +330,7 @@ pub(crate) async fn request_handler(
                     METH_OPEN_EVENT_API_KEY, Flags::None, AccessLevel::Read, ApiTokenParam::RPC_TYPE_STR, OpenEventResult::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
-                    // user with Service access or user_id == event_owner can read event records
+                    // user with Service access, user_id == event_owner or the API token holder (QuickEvent) can read event records
                     // read event record is privileged operation, because it exposes api_key
                     METH_READ_EVENT_RECORD, Flags::UserIDRequired, AccessLevel::Service, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR, &[], "",
                 ),
@@ -326,14 +405,9 @@ pub(crate) async fn request_handler(
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             let role = caller_event_role(&rq, &app_state, p.event_id).await;
-                            // The caller presenting the API token knows it already.
-                            let can_read_api_token = role == Some(EventRole::Owner) || rq.meta().get(QX_API_TOKEN).is_some();
-                            m.resolve(method_rights_for_role(method, EVENTCTL_ROOT_METHODS, role), async move || {
-                                let mut res = app_state.read().await.load_event_record(p.event_id).await
+                            m.resolve(owner_or_api_token_method_rights(method, EVENTCTL_ROOT_METHODS, role), async move || {
+                                let res = app_state.read().await.load_event_record(p.event_id).await
                                     .map_err(anyhow_to_rpc_error)?;
-                                if !can_read_api_token {
-                                    res.api_token = "".into();
-                                }
                                 Ok(res.to_rpcvalue())
                             })
                         },
@@ -357,8 +431,8 @@ pub(crate) async fn request_handler(
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
                                 let event_id = app_state.read().await.api_token_to_event_id(&p.api_token).await
                                     .map_err(anyhow_to_rpc_error)?;
-                                if caller_event_role(&rq, &app_state, event_id).await != Some(EventRole::Owner) {
-                                    return Err(permission_denied("Only the event owner can delete the event"));
+                                if !matches!(caller_event_role(&rq, &app_state, event_id).await, Some(EventRole::Owner(_) | EventRole::Admin(_))) {
+                                    return Err(permission_denied("Only the event owner or an admin can delete the event"));
                                 }
                                 let was_deleted = State::delete_event(&app_state, event_id, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)?;
@@ -399,7 +473,7 @@ pub(crate) async fn request_handler(
                     METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
                 ),
                 MetaMethod::new_static(
-                    // only event organizers or a user with Service access can close the event
+                    // only the owner, the API token holder (QuickEvent) or a user with Service access can close the event
                     METH_EVENT_CLOSE, Flags::UserIDRequired, AccessLevel::Service, "",  "", &[], "",
                 ),
                 MetaMethod::new_static(
@@ -411,7 +485,7 @@ pub(crate) async fn request_handler(
                     &[(SIG_EVENT_DB_MODE_CHNG, Some(EventDbMode::RPC_TYPE_STR))], "",
                 ),
                 MetaMethod::new_static(
-                    // only user_id == event_owner or a user with Service access can change the database mode
+                    // only user_id == event_owner, the API token holder (QuickEvent) or a user with Service access can change the database mode
                     METH_SET_EVENT_DB_MODE, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Service, EventDbMode::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
                 ),
             ];
@@ -435,11 +509,11 @@ pub(crate) async fn request_handler(
                             };
                             let role = caller_event_role(&rq, &app_state, event_id).await;
                             m.resolve(EVENTCTL_NODE_METHODS, async move || {
-                                let Some(user_id) = sanitize_user_id(&rq).map(str::to_string) else {
-                                    return Err::<RpcValue, _>(str_to_rpc_error("user id is required"));
+                                let Some(role) = role.filter(|role| *role != EventRole::Other) else {
+                                    return Err::<RpcValue, _>(permission_denied("Late entries cannot be made by unauthorized users"));
                                 };
-                                let Some(role) = role else {
-                                    return Err(permission_denied("Late entries cannot be made in this event"));
+                                let Some(user_id) = role.user_id().or_else(|| sanitize_user_id(&rq)).map(str::to_string) else {
+                                    return Err(str_to_rpc_error("user id is required"));
                                 };
                                 app_state.read().await.opened_event_status(event_id).await.map_err(anyhow_to_rpc_error)?;
                                 let db_mode = State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
@@ -449,7 +523,7 @@ pub(crate) async fn request_handler(
                                     EventDbMode::Master => Box::new(LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone())),
                                     _ => return Err(str_to_rpc_error(&format!("Late entries cannot be updated in {db_mode:?} DB mode"))),
                                 };
-                                check_late_entry_change(qxsql.as_ref(), &params, &user_id, role).await?;
+                                check_late_entry_change(qxsql.as_ref(), &params, &role).await?;
                                 if let Some(qxchange_id) = params.change_id {
                                     if params.late_entry.is_none() {
                                         // delete existing record with no changes
@@ -484,7 +558,7 @@ pub(crate) async fn request_handler(
                                 }
                             })
                         },
-                        METH_EVENT_CLOSE => m.resolve(escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await, async move || {
+                        METH_EVENT_CLOSE => m.resolve(escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await, async move || {
                             let res = State::close_event(&app_state, event_id, client_cmd_tx.clone()).await;
                             res.map_err(anyhow_to_rpc_error)
                         }),
@@ -502,7 +576,7 @@ pub(crate) async fn request_handler(
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, err),
                             };
                             let role = caller_event_role(&rq, &app_state, event_id).await;
-                            m.resolve(owner_only_method_rights(method, EVENTCTL_NODE_METHODS, role), async move || {
+                            m.resolve(owner_or_api_token_method_rights(method, EVENTCTL_NODE_METHODS, role), async move || {
                                 State::set_event_db_mode(&app_state, event_id, db_mode, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)
                             })
@@ -622,7 +696,7 @@ pub(crate) async fn request_handler(
                 Method::Ls(ls) => ls.resolve(methods, async move || Ok(vec![])),
                 Method::Other(m) => {
                     let method = m.method();
-                    let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods);
+                    let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods);
                     if method == METH_PUSH_DB_COMMIT {
                         let expected_sha1 = match parse_sha1_param(rq.param().unwrap_or_default()) {
                             Ok(expected_sha1) => expected_sha1,
@@ -716,11 +790,11 @@ fn late_entry_target(late_entry: &LateEntry) -> (&'static str, i64) {
     }
 }
 
-/// Checks that `user_id` with `role` may make the late entry change in `params`:
+/// Checks that the caller with `role` may make the late entry change in `params`:
 /// - an existing change can be changed or dropped only by its author or an event organizer, and only while Pending,
 /// - a change stays about the same run or class,
 /// - late entries can be made only for an existing stage that is not run yet, not before the event's current stage.
-async fn check_late_entry_change(qxsql: &dyn QxSqlApiRecChng, params: &LateEntryParams, user_id: &str, role: EventRole) -> Result<(), RpcError> {
+async fn check_late_entry_change(qxsql: &dyn QxSqlApiRecChng, params: &LateEntryParams, role: &EventRole) -> Result<(), RpcError> {
     let stage = if let Some(change_id) = params.change_id {
         let result = qxsql.query(
             "SELECT user_id, status, stage_id, foreign_table, foreign_id FROM qxchanges WHERE id = :id AND data_type = 'LateEntry'",
@@ -730,7 +804,12 @@ async fn check_late_entry_change(qxsql: &dyn QxSqlApiRecChng, params: &LateEntry
             return Err(str_to_rpc_error(&format!("Late entry {change_id} does not exist")));
         };
         let column = |ix: usize| row.get(ix).unwrap_or(&DbValue::Null);
-        if role == EventRole::Other && column(0).as_str() != Some(user_id) {
+        let is_author_or_organizer = match role {
+            EventRole::LoggedInCompetitor(email) => column(0).as_str() == Some(email.as_str()),
+            EventRole::Other => false,
+            EventRole::Owner(_) | EventRole::Admin(_) | EventRole::ApiTokenHolder | EventRole::Organizer(_) => true,
+        };
+        if !is_author_or_organizer {
             return Err(permission_denied("Only the author or an event organizer can change a late entry"));
         }
         if column(1).as_str() != Some("Pending") {
