@@ -12,6 +12,7 @@ use shvclient::clientnode::{META_METHOD_DIR, META_METHOD_LS, Method, RequestHand
 use shvproto::{RpcValue, from_rpcvalue};
 use shvrpc::metamethod::{AccessLevel, MetaMethod, Flags};
 use shvrpc::{RpcMessage, RpcMessageMetaTags};
+use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
@@ -96,26 +97,29 @@ struct ListEventsResult {
     events: Vec<EventListItem>,
 }
 
-pub(crate) async fn escalate_event_owner_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
-    // log::info!("escalate_event_owner_rights, method_name: {method_name}, event id: {event_id:?}");
-    let Some(mm) = methods.iter().find(|&m| m.name == method_name) else {
-        warn!("Unknown method: {method_name}");
-        return vec![];
-    };
+/// The caller's role in an event, it decides the event specific rights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventRole {
+    /// The event record's `owner`, or a caller with Service access (admin).
+    /// Only they can edit the event record, read the API token and delete the event.
+    Owner,
+    /// An `Organizer` member, or a caller with a valid `qx_api_token` (e.g. QuickEvent).
+    Organizer,
+    /// Anybody else.
+    Other,
+}
 
-    if !mm.flags.contains(Flags::UserIDRequired) {
-        return vec![ mm.clone() ];
-    }
+fn is_admin(rq: &RpcMessage) -> bool {
+    rq.access_level().is_some_and(|level| level >= AccessLevel::Service as i32)
+}
 
-    let Some(event_id) = event_id else {
-        warn!("Event id not provided for method: {method_name}");
-        return vec![];
-    };
-
+/// The caller's role in the event, `None` when they are denied any event specific access
+/// (unknown event, banned user, API token of another event).
+pub(crate) async fn caller_event_role(rq: &RpcMessage, app_state: &SharedAppState, event_id: EventId) -> Option<EventRole> {
     // 1. Resolve the event; reject if unavailable.
-    let Ok(event_record) = State::event_record(&app_state, event_id).await else {
-        warn!("Invalid event id: {event_id} for method: {method_name}");
-        return vec![];
+    let Ok(event_record) = State::event_record(app_state, event_id).await else {
+        warn!("Invalid event id: {event_id}");
+        return None;
     };
     let event_record = event_record.read().await;
 
@@ -124,32 +128,46 @@ pub(crate) async fn escalate_event_owner_rights(rq: &RpcMessage, app_state: Shar
     let user_role = user_id.and_then(|u| event_record.config.members.get(u));
     if user_role == Some(&Role::Banned) {
         warn!("User: {user_id:?} is banned");
-        return vec![];
+        return None;
     }
 
     // 3. Validate the API token if supplied.
-    let api_token = rq.meta().get(QX_API_TOKEN).map(|v| v.as_str());
-    let valid_api_token = match api_token {
+    let valid_api_token = match rq.meta().get(QX_API_TOKEN).map(|v| v.as_str()) {
         Some(api_token) if api_token == event_record.api_token => true,
         Some(_) => {
             warn!("API token does not match event_id: {event_id}");
-            return vec![];
+            return None;
         }
         None => false,
     };
 
+    // 4. The owner has all rights, organizers the event management ones.
+    if is_admin(rq) || user_id.is_some_and(|u| u == event_record.owner) {
+        Some(EventRole::Owner)
+    } else if valid_api_token || user_role == Some(&Role::Organizer) {
+        Some(EventRole::Organizer)
+    } else {
+        Some(EventRole::Other)
+    }
+}
 
-    // 4. Allow access if either the token is valid or the user is an organizer.
-    let is_organizer = user_id.map(|u| u == event_record.owner).unwrap_or(false)
-        || user_role == Some(&Role::Organizer);
-    let called_by_event_organizer = valid_api_token || is_organizer;
-
-    // 5. Apply the method's access-level logic.
+/// Rights to call `method_name` for a caller with `role`: the owner and organizers need Read access only,
+/// others the method's own access level, nobody when the role is `None`.
+fn method_rights_for_role(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
+    let Some(mm) = methods.iter().find(|&m| m.name == method_name) else {
+        warn!("Unknown method: {method_name}");
+        return vec![];
+    };
+    if !mm.flags.contains(Flags::UserIDRequired) {
+        return vec![ mm.clone() ];
+    }
+    let Some(role) = role else {
+        return vec![];
+    };
+    let called_by_event_organizer = role != EventRole::Other;
     if !called_by_event_organizer {
         warn!("Method: {method_name} not called by event organizer");
-        warn!("User id: {:?}", user_id);
     }
-
     vec![
         MetaMethod::new_static(
             &mm.name,
@@ -161,6 +179,31 @@ pub(crate) async fn escalate_event_owner_rights(rq: &RpcMessage, app_state: Shar
             mm.description.as_ref(),
         )
     ]
+}
+
+pub(crate) async fn escalate_event_owner_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
+    let needs_role = methods.iter().any(|m| m.name == method_name && m.flags.contains(Flags::UserIDRequired));
+    let role = match event_id {
+        Some(event_id) if needs_role => caller_event_role(rq, &app_state, event_id).await,
+        None if needs_role => {
+            warn!("Event id not provided for method: {method_name}");
+            None
+        }
+        _ => None,
+    };
+    method_rights_for_role(&method_name, methods, role)
+}
+
+/// Rights to call an owner-only method: organizers count as anybody else, so only the owner
+/// (or a caller with the method's own access level, Service) can call it.
+fn owner_only_method_rights(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
+    let role = role.map(|role| if role == EventRole::Organizer { EventRole::Other } else { role });
+    method_rights_for_role(method_name, methods, role)
+}
+
+fn permission_denied(msg: &str) -> RpcError {
+    warn!("Permission denied: {msg}");
+    RpcError::new(RpcErrorCode::PermissionDenied, msg.to_string())
 }
 
 pub(crate) async fn request_handler(
@@ -209,7 +252,7 @@ pub(crate) async fn request_handler(
                     METH_READ_EVENT_RECORD, Flags::UserIDRequired, AccessLevel::Service, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
-                    // user with Service access or user_id == event_owner can update event records
+                    // only user_id == event_owner or a user with Service access can update event records
                     METH_UPDATE_EVENT_RECORD, Flags::UserIDRequired, AccessLevel::Service, UpdateEventRecordParams::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
@@ -272,9 +315,15 @@ pub(crate) async fn request_handler(
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
-                            m.resolve(escalate_event_owner_rights(&rq, app_state.clone(), Some(p.event_id), method.to_owned(), EVENTCTL_ROOT_METHODS).await, async move || {
-                                let res = app_state.read().await.load_event_record(p.event_id).await
+                            let role = caller_event_role(&rq, &app_state, p.event_id).await;
+                            // The caller presenting the API token knows it already.
+                            let can_read_api_token = role == Some(EventRole::Owner) || rq.meta().get(QX_API_TOKEN).is_some();
+                            m.resolve(method_rights_for_role(method, EVENTCTL_ROOT_METHODS, role), async move || {
+                                let mut res = app_state.read().await.load_event_record(p.event_id).await
                                     .map_err(anyhow_to_rpc_error)?;
+                                if !can_read_api_token {
+                                    res.api_token = "".into();
+                                }
                                 Ok(res.to_rpcvalue())
                             })
                         },
@@ -283,7 +332,8 @@ pub(crate) async fn request_handler(
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
-                            m.resolve(escalate_event_owner_rights(&rq, app_state.clone(), Some(p.event_id), method.to_owned(), EVENTCTL_ROOT_METHODS).await, async move || {
+                            let role = caller_event_role(&rq, &app_state, p.event_id).await;
+                            m.resolve(owner_only_method_rights(method, EVENTCTL_ROOT_METHODS, role), async move || {
                                 let res = State::update_event_record(&app_state, p.event_id, p.change, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(res)
@@ -297,6 +347,9 @@ pub(crate) async fn request_handler(
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
                                 let event_id = app_state.read().await.api_token_to_event_id(&p.api_token).await
                                     .map_err(anyhow_to_rpc_error)?;
+                                if caller_event_role(&rq, &app_state, event_id).await != Some(EventRole::Owner) {
+                                    return Err(permission_denied("Only the event owner can delete the event"));
+                                }
                                 let was_deleted = State::delete_event(&app_state, event_id, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(RpcValue::from(was_deleted))
@@ -347,7 +400,7 @@ pub(crate) async fn request_handler(
                     &[(SIG_EVENT_DB_MODE_CHNG, Some(EventDbMode::RPC_TYPE_STR))], "",
                 ),
                 MetaMethod::new_static(
-                    // user with Service access or user_id == event_owner can change the database mode
+                    // only user_id == event_owner or a user with Service access can change the database mode
                     METH_SET_EVENT_DB_MODE, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Service, EventDbMode::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
                 ),
             ];
@@ -438,7 +491,8 @@ pub(crate) async fn request_handler(
                                 Ok(db_mode) => db_mode,
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, err),
                             };
-                            m.resolve(escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await, async move || {
+                            let role = caller_event_role(&rq, &app_state, event_id).await;
+                            m.resolve(owner_only_method_rights(method, EVENTCTL_NODE_METHODS, role), async move || {
                                 State::set_event_db_mode(&app_state, event_id, db_mode, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)
                             })

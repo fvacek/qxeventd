@@ -114,6 +114,78 @@ fn create_event_and_read_record_by_owner_only() {
     });
 }
 
+async fn update_event_record(client: &mut TestClient, event_id: i64, change: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
+    client.call(request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{change}}}"#), user, AccessLevel::Read)).await
+}
+
+async fn read_event_record(client: &mut TestClient, event_id: i64, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
+    client.call(request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), user, AccessLevel::Read)).await
+}
+
+const MEMBERS: &str = r#"{"members":{"olga":"Organizer"}}"#;
+
+#[test]
+fn organizer_member_cannot_read_api_token() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event(&mut client, "fanda").await;
+        update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.expect("owner sets members");
+
+        let res = read_event_record(&mut client, event_id, "olga").await.expect("organizer can read event record");
+        assert_eq!(res.as_map()["owner"].as_str(), "fanda");
+        assert_eq!(res.as_map()["api_token"].as_str(), "");
+    });
+}
+
+#[test]
+fn only_owner_can_edit_event() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, api_token) = create_event(&mut client, "fanda").await;
+        update_event_record(&mut client, event_id, &format!(r#"{{"name":"Cup","config":{MEMBERS}}}"#), "fanda").await.expect("owner edits event");
+
+        // neither an organizer member, nor the API token holder, nor a stranger can edit any field
+        for change in [r#"{"name":"Spring Cup"}"#, r#"{"owner":"olga"}"#, r#"{"config":{"members":{}}}"#] {
+            assert_permission_denied(update_event_record(&mut client, event_id, change, "olga").await);
+            assert_permission_denied(update_event_record(&mut client, event_id, change, "eve").await);
+        }
+        let rq = request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{{"name":"Spring Cup"}}}}"#), "eve", AccessLevel::Read);
+        assert_permission_denied(client.call(with_api_token(rq, &api_token)).await);
+        let set_db_mode = |user: &str| request(&format!("eventctl/{event_id}"), "setEventDbMode", r#""ReadOnly""#, user, AccessLevel::Read);
+        assert_permission_denied(client.call(set_db_mode("olga")).await);
+
+        let res = read_event_record(&mut client, event_id, "fanda").await.unwrap();
+        assert_eq!(res.as_map()["name"].as_str(), "Cup");
+        assert_eq!(res.as_map()["db_mode"].as_str(), "Archived");
+
+        // admin can edit
+        let rq = request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{{"name":"Admin Cup"}}}}"#), "admin", AccessLevel::Service);
+        client.call(rq).await.expect("admin edits event");
+
+        // owner can hand the event over, then they are an ordinary user
+        update_event_record(&mut client, event_id, r#"{"owner":"olga"}"#, "fanda").await.expect("owner changes owner");
+        assert_permission_denied(update_event_record(&mut client, event_id, r#"{"owner":"fanda"}"#, "fanda").await);
+        update_event_record(&mut client, event_id, r#"{"name":"Olga Cup"}"#, "olga").await.expect("new owner edits event");
+    });
+}
+
+#[test]
+fn only_owner_can_delete_event() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, api_token) = create_event(&mut client, "fanda").await;
+        update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.expect("owner sets members");
+        let delete = |user: &str, access: AccessLevel| request("eventctl", "deleteEvent", &format!(r#"{{"api_token":"{api_token}"}}"#), user, access);
+
+        // knowing the API token is not enough
+        assert_permission_denied(client.call(delete("olga", AccessLevel::Read)).await);
+        assert_permission_denied(client.call(delete("eve", AccessLevel::Read)).await);
+        // admin can
+        let res = client.call(delete("admin", AccessLevel::Service)).await.expect("admin deletes event");
+        assert_eq!(res, RpcValue::from(true));
+    });
+}
+
 #[test]
 fn open_event_returns_event_id_and_mount_point() {
     smol::block_on(async {
