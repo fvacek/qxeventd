@@ -47,7 +47,7 @@ struct StageConfig {
 
 impl EventConfig {
     /// Missing or invalid values are replaced by defaults.
-    pub(crate) async fn load(sql_api: &impl QxSqlApi) -> anyhow::Result<Self> {
+    pub(crate) async fn load(sql_api: &(impl QxSqlApi + ?Sized)) -> anyhow::Result<Self> {
         let result = sql_api.query("SELECT id, CAST(cvalue AS TEXT) AS cvalue FROM config WHERE id IS NOT NULL", None).await?;
         let config = result.rows.iter()
             .filter_map(|row| {
@@ -79,6 +79,15 @@ impl EventConfig {
             main_referee: string(KEY_MAIN_REFEREE),
             stages,
         })
+    }
+
+    pub(crate) fn stage_count(&self) -> usize {
+        self.stage_count
+    }
+
+    /// The stage being run, its and earlier stages' entries cannot be changed anymore.
+    pub(crate) fn current_stage(&self) -> usize {
+        self.current_stage
     }
 
     fn stage(&self, stage: usize) -> Option<&StageConfig> {

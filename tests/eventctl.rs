@@ -1381,3 +1381,86 @@ fn push_db_commit_reopens_open_event_only() {
         }
     });
 }
+
+/// Opened event with stages 1-3, stage 2 running, in Master DB mode accepting late entries.
+/// `olga` is an organizer, `bob` is banned.
+async fn open_event_for_late_entries(client: &mut TestClient) -> i64 {
+    let (path, _api_token) = open_event_for_sql(client, "fanda").await;
+    let event_id: i64 = path.split('/').nth(1).unwrap().parse().unwrap();
+    update_event_record(client, event_id, r#"{"config":{"members":{"olga":"Organizer","bob":"Banned"}}}"#, "fanda").await.unwrap();
+    set_db_mode(client, event_id, "Master", "fanda").await.unwrap();
+    for (key, value) in [("event.stageCount", "3"), ("event.currentStageId", "2")] {
+        let sql = format!(r#"["INSERT OR REPLACE INTO config (id, cvalue) VALUES ('{key}', '{value}')",{{}}]"#);
+        client.call(request(&path, "exec", &sql, "fanda", AccessLevel::Read)).await.unwrap();
+    }
+    event_id
+}
+
+async fn update_late_entry(client: &mut TestClient, event_id: i64, param: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
+    client.call(request(&format!("eventctl/{event_id}"), "updateLateEntry", param, user, AccessLevel::Read)).await
+}
+
+fn new_entry(stage: i64, class_id: i64) -> String {
+    format!(r#"{{"stage_id":{stage},"late_entry":{{"kind":{{"NewEntry":{{"classId":{class_id}}}}},"lastname":"Novak"}}}}"#)
+}
+
+fn change_entry(stage: i64, change_id: i64, class_id: i64) -> String {
+    format!(r#"{{"stage_id":{stage},"change_id":{change_id},"late_entry":{{"kind":{{"NewEntry":{{"classId":{class_id}}}}},"lastname":"Dvorak"}}}}"#)
+}
+
+fn drop_entry(stage: i64, change_id: i64) -> String {
+    format!(r#"{{"stage_id":{stage},"change_id":{change_id}}}"#)
+}
+
+fn assert_error_contains(res: Result<RpcValue, shvrpc::rpcmessage::RpcError>, text: &str) {
+    let err = res.expect_err("call should fail");
+    assert!(err.to_string().contains(text), "{err}");
+}
+
+#[test]
+fn late_entry_only_for_stages_not_run_yet() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+
+        update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve").await.expect("current stage");
+        update_late_entry(&mut client, event_id, &new_entry(3, 5), "eve").await.expect("next stage");
+        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(1, 5), "eve").await, "cannot be changed");
+        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(1, 5), "olga").await, "cannot be changed");
+        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(4, 5), "eve").await, "does not exist");
+        assert_error_contains(update_late_entry(&mut client, event_id, &new_entry(0, 5), "eve").await, "does not exist");
+    });
+}
+
+#[test]
+fn late_entry_changed_only_by_author_or_organizer_while_pending() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        let id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve").await.unwrap().as_int();
+
+        // other users cannot change or drop it, a banned one cannot even make one
+        assert_permission_denied(update_late_entry(&mut client, event_id, &change_entry(2, id, 5), "mallory").await);
+        assert_permission_denied(update_late_entry(&mut client, event_id, &drop_entry(2, id), "mallory").await);
+        assert_permission_denied(update_late_entry(&mut client, event_id, &new_entry(2, 5), "bob").await);
+
+        // the author and organizers can, but not to another run or class
+        update_late_entry(&mut client, event_id, &change_entry(2, id, 5), "eve").await.expect("author changes");
+        update_late_entry(&mut client, event_id, &change_entry(2, id, 5), "olga").await.expect("organizer changes");
+        assert_error_contains(update_late_entry(&mut client, event_id, &change_entry(2, id, 6), "eve").await, "another run or class");
+        assert_error_contains(update_late_entry(&mut client, event_id, &drop_entry(2, 999), "eve").await, "does not exist");
+
+        // a resolved one cannot be changed by anybody
+        let path = format!("eventctl/{event_id}/sql");
+        client.call(request(&path, "exec", &format!(r#"["UPDATE qxchanges SET status = 'Accepted' WHERE id = {id}",{{}}]"#), "fanda", AccessLevel::Read)).await.unwrap();
+        for user in ["eve", "olga"] {
+            assert_error_contains(update_late_entry(&mut client, event_id, &change_entry(2, id, 5), user).await, "pending");
+            assert_error_contains(update_late_entry(&mut client, event_id, &drop_entry(2, id), user).await, "pending");
+        }
+
+        // the author can drop their pending one
+        let id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve").await.unwrap().as_int();
+        let res = update_late_entry(&mut client, event_id, &drop_entry(2, id), "eve").await.expect("author drops");
+        assert_eq!(res, RpcValue::from(true));
+    });
+}

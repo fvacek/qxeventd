@@ -1,6 +1,8 @@
 
 use log::warn;
 use qxsql::sql::{CREATE_PARAMS, CREATE_RESULT, DELETE_PARAMS, DELETE_RESULT, EXEC_PARAMS, EXEC_RESULT, QUERY_PARAMS, QUERY_RESULT, READ_PARAMS, READ_RESULT, UPDATE_PARAMS, UPDATE_RESULT};
+use qxsql::DbValue;
+use qxsql::sql::record_from_slice;
 use qxsql::{QueryAndParams, QxSqlApi, QxSqlApiRecChng, RecDeleteParam, RecInsertParam, RecReadParam, RecUpdateParam};
 use serde::{Serialize, Deserialize};
 use crate::eventsqlapi::LocalEventSqlApi;
@@ -15,6 +17,7 @@ use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
+use crate::qe::EventConfig;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
@@ -422,9 +425,13 @@ pub(crate) async fn request_handler(
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!(err)),
                             };
+                            let role = caller_event_role(&rq, &app_state, event_id).await;
                             m.resolve(EVENTCTL_NODE_METHODS, async move || {
                                 let Some(user_id) = sanitize_user_id(&rq).map(str::to_string) else {
                                     return Err::<RpcValue, _>(str_to_rpc_error("user id is required"));
+                                };
+                                let Some(role) = role else {
+                                    return Err(permission_denied("Late entries cannot be made in this event"));
                                 };
                                 app_state.read().await.opened_event_status(event_id).await.map_err(anyhow_to_rpc_error)?;
                                 let db_mode = State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
@@ -434,6 +441,7 @@ pub(crate) async fn request_handler(
                                     EventDbMode::Master => Box::new(LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone())),
                                     _ => return Err(str_to_rpc_error(&format!("Late entries cannot be updated in {db_mode:?} DB mode"))),
                                 };
+                                check_late_entry_change(qxsql.as_ref(), &params, &user_id, role).await?;
                                 if let Some(qxchange_id) = params.change_id {
                                     if params.late_entry.is_none() {
                                         // delete existing record with no changes
@@ -447,18 +455,12 @@ pub(crate) async fn request_handler(
                                     let ok = qxsql.update_record_with_recchng("qxchanges", qxchange_id.into(), &qxchange.to_record(), None).await.map_err(anyhow_to_rpc_error)?;
                                     Ok(RpcValue::from(ok))
                                 } else {
-                                    let (foreign_table, foreign_id) = if let Some(le) = &params.late_entry {
-                                        match le.kind {
-                                            qxchange::LateEntryKind::Update { run_id: id } => ("runs".to_string(), id),
-                                            qxchange::LateEntryKind::NewEntry { class_id: id } => ("classes".to_string(), id),
-                                            qxchange::LateEntryKind::DeleteEntry { run_id: id } => ("runs".to_string(), id),
-                                        }
-                                    } else {
+                                    let Some((foreign_table, foreign_id)) = params.late_entry.as_ref().map(late_entry_target) else {
                                         return Err(str_to_rpc_error("Run or Class ID is required"));
                                     };
                                     let qxchange = QxChangeRecord {
                                         stage_id: params.stage_id,
-                                        foreign_table: Some(foreign_table),
+                                        foreign_table: Some(foreign_table.to_string()),
                                         foreign_id: Some(foreign_id),
                                         data_type: "LateEntry".to_string(),
                                         data: params.late_entry.map(Data::LateEntry),
@@ -698,6 +700,56 @@ struct LateEntryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issuer: Option<String>,
 }
+/// Table and id of the run or class the late entry is about.
+fn late_entry_target(late_entry: &LateEntry) -> (&'static str, i64) {
+    match late_entry.kind {
+        qxchange::LateEntryKind::Update { run_id } | qxchange::LateEntryKind::DeleteEntry { run_id } => ("runs", run_id),
+        qxchange::LateEntryKind::NewEntry { class_id } => ("classes", class_id),
+    }
+}
+
+/// Checks that `user_id` with `role` may make the late entry change in `params`:
+/// - an existing change can be changed or dropped only by its author or an event organizer, and only while Pending,
+/// - a change stays about the same run or class,
+/// - late entries can be made only for an existing stage that is not run yet, not before the event's current stage.
+async fn check_late_entry_change(qxsql: &dyn QxSqlApiRecChng, params: &LateEntryParams, user_id: &str, role: EventRole) -> Result<(), RpcError> {
+    let stage = if let Some(change_id) = params.change_id {
+        let result = qxsql.query(
+            "SELECT user_id, status, stage_id, foreign_table, foreign_id FROM qxchanges WHERE id = :id AND data_type = 'LateEntry'",
+            Some(&record_from_slice(&[("id", change_id.into())])),
+        ).await.map_err(anyhow_to_rpc_error)?;
+        let Some(row) = result.rows.first() else {
+            return Err(str_to_rpc_error(&format!("Late entry {change_id} does not exist")));
+        };
+        let column = |ix: usize| row.get(ix).unwrap_or(&DbValue::Null);
+        if role == EventRole::Other && column(0).as_str() != Some(user_id) {
+            return Err(permission_denied("Only the author or an event organizer can change a late entry"));
+        }
+        if column(1).as_str() != Some("Pending") {
+            return Err(str_to_rpc_error("Only a pending late entry can be changed"));
+        }
+        if let Some(late_entry) = &params.late_entry {
+            let (table, id) = late_entry_target(late_entry);
+            if column(3).as_str() != Some(table) || column(4).to_int() != Some(id) {
+                return Err(str_to_rpc_error("A late entry cannot be changed to another run or class"));
+            }
+        }
+        column(2).to_int().ok_or_else(|| str_to_rpc_error(&format!("Late entry {change_id} has no stage")))?
+    } else {
+        params.stage_id
+    };
+
+    let config = EventConfig::load(qxsql).await.map_err(anyhow_to_rpc_error)?;
+    let stage_exists = usize::try_from(stage).is_ok_and(|stage| (1..=config.stage_count()).contains(&stage));
+    if !stage_exists {
+        return Err(str_to_rpc_error(&format!("Stage {stage} does not exist")));
+    }
+    if usize::try_from(stage).is_ok_and(|stage| stage < config.current_stage()) {
+        return Err(str_to_rpc_error(&format!("Late entries of stage {stage} cannot be changed, stage {} is running", config.current_stage())));
+    }
+    Ok(())
+}
+
 impl TryFrom<&RpcValue> for LateEntryParams {
     type Error = String;
     fn try_from(value: &RpcValue) -> Result<Self, Self::Error> {
