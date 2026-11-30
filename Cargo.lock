@@ -1482,6 +1482,7 @@ dependencies = [
  "qxsql",
  "rand",
  "rpc-type-derive",
+ "rusqlite",
  "rusqlite_migration",
  "serde",
  "serde_json",

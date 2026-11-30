@@ -30,6 +30,12 @@ impl LocalEventSqlApi {
             .cloned()
             .ok_or_else(|| anyhow!("Event id: {} is not open.", self.event_id))
     }
+    /// See [`LocalDbSqlApi::query_read_only`].
+    pub async fn query_read_only(&self, query: &str, params: Option<&Record>) -> anyhow::Result<QueryResult> {
+        let event = self.opened_event().await?;
+        let db = event.use_db().await?;
+        LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone()).query_read_only(query, params).await
+    }
     // pub async fn create_record_event(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<i64> {
     //         return self.create_record_with_recchng(table, record, issuer).await;
     // }

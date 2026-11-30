@@ -34,6 +34,10 @@ pub async fn migrate_event_db(db_file: &str, event_data: &EventRecord, client_co
                     .journal_mode(JournalMode::Wal);
     let pool = pool.open()
                     .await?;
+    // Clients run SQL on the event DB, ATTACH would let them read and write other files.
+    for res in pool.conn_for_each(|conn| conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0)).await {
+        res?;
+    }
 
     // Update the database schema, atomically
     pool.conn_mut(|conn| Ok(migrate_event_db_connection(conn))).await??;

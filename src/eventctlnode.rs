@@ -546,7 +546,7 @@ pub(crate) async fn request_handler(
                             let query = QueryAndParams::try_from(rq.param().unwrap_or_default())
                                 .map_err(|err| str_to_rpc_error(&err))?;
                             let sql_api = LocalEventSqlApi::new(event_id, app_state, client_cmd_tx);
-                            sql_api.query(query.query(), query.params()).await
+                            sql_api.query_read_only(query.query(), query.params()).await
                                 .map(|res| res.to_rpcvalue())
                                 .map_err(anyhow_to_rpc_error)
                         }),

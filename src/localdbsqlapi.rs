@@ -7,6 +7,12 @@ use shvclient::ClientCommandSender;
 pub struct LocalDbSqlApi(async_sqlite::Pool, Option<ClientCommandSender>);
 
 impl LocalDbSqlApi {
+    /// Like `query`, but rejects a statement that would modify the database, for queries sent by clients.
+    /// `query` itself cannot, `qxsql` inserts records by `INSERT ... RETURNING` through it.
+    pub async fn query_read_only(&self, query: &str, params: Option<&Record>) -> anyhow::Result<QueryResult> {
+        let empty_params = Record::default();
+        sql_query(&self.0, query, params.unwrap_or(&empty_params), true).await
+    }
     pub fn new(pool: async_sqlite::Pool, client_command_sender: ClientCommandSender) -> Self {
         Self(pool, Some(client_command_sender))
     }
@@ -19,7 +25,7 @@ impl LocalDbSqlApi {
 impl qxsql::QxSqlApi for LocalDbSqlApi {
     async fn query(&self, query: &str, params: Option<&Record>) -> anyhow::Result<QueryResult> { let empty_params = Record::default();
         let params = params.unwrap_or(&empty_params);
-        sql_query(&self.0, query, params).await
+        sql_query(&self.0, query, params, false).await
     }
     async fn exec(&self, query: &str, params: Option<&Record>) -> anyhow::Result<ExecResult> {
         let empty_params = Record::default();
@@ -79,7 +85,8 @@ pub(crate) fn create_param_refs(params: &[(String, async_sqlite::rusqlite::types
 async fn sql_query(
     db_pool: &async_sqlite::Pool,
     query: &str,
-    params: &Record
+    params: &Record,
+    read_only: bool,
 ) -> anyhow::Result<QueryResult> {
     let query = query.to_string();
     let params = process_record_params(params)?;
@@ -87,6 +94,10 @@ async fn sql_query(
         .conn(move |conn| {
             let param_refs = create_param_refs(&params);
             let mut stmt = conn.prepare(&query)?;
+            // Running the statement executes it, whatever it is, a non read-only one must not even start.
+            if read_only && !stmt.readonly() {
+                return Ok(None);
+            }
             let fields: Vec<DbField> = stmt.column_names().iter().map(|s| DbField { name: s.to_string() }).collect();
             let rows = stmt
                 .query_map(&param_refs[..], |row| {
@@ -104,10 +115,10 @@ async fn sql_query(
                     Ok(rec)
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(QueryResult { fields, rows })
+            Ok(Some(QueryResult { fields, rows }))
         })
         .await?;
-    Ok(table)
+    table.ok_or_else(|| anyhow::anyhow!("Only read-only statements are allowed in query, use exec to modify data"))
 }
 
 async fn sql_exec(

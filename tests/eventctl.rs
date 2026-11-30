@@ -987,6 +987,46 @@ fn sql_api_requires_opened_event() {
 }
 
 #[test]
+fn sql_query_is_read_only() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (path, _api_token) = open_event_for_sql(&mut client, "fanda").await;
+        let sql = |query: &str| RpcValue::from(vec![RpcValue::from(query), RpcValue::from(shvproto::Map::new())]).to_cpon();
+        let config_count = async |client: &mut TestClient| client.call(request(&path, "query", &sql("SELECT COUNT(*) AS n FROM config"), "eve", AccessLevel::Read)).await
+            .expect("anybody can read").get("rows").unwrap().as_list()[0].as_list()[0].as_int();
+        let count = config_count(&mut client).await;
+        assert!(count > 0);
+
+        let attached = format!("{}/attached.sqlite", data_dir());
+        let vacuumed = format!("{}/vacuumed.sqlite", data_dir());
+        for statement in [
+            "DELETE FROM config".to_string(),
+            "UPDATE config SET cvalue = 'x'".to_string(),
+            "INSERT INTO config (id, cvalue) VALUES ('x', 'y') RETURNING id".to_string(),
+            "CREATE TABLE x (id INTEGER)".to_string(),
+            "PRAGMA user_version = 7".to_string(),
+            "SELECT 1; DELETE FROM config".to_string(),
+            format!("ATTACH DATABASE '{attached}' AS x"),
+            format!("VACUUM INTO '{vacuumed}'"),
+        ] {
+            for user in ["eve", "fanda"] {
+                let res = client.call(request(&path, "query", &sql(&statement), user, AccessLevel::Read)).await;
+                assert!(res.is_err(), "{user}: {statement}: {res:?}");
+            }
+        }
+        // the owner's exec can modify the event data, but not reach other files
+        for statement in [format!("ATTACH DATABASE '{attached}' AS x"), format!("VACUUM INTO '{vacuumed}'")] {
+            let res = client.call(request(&path, "exec", &sql(&statement), "fanda", AccessLevel::Read)).await;
+            assert!(res.is_err(), "{statement}: {res:?}");
+        }
+
+        assert_eq!(config_count(&mut client).await, count);
+        assert!(!std::path::Path::new(&attached).exists());
+        assert!(!std::path::Path::new(&vacuumed).exists());
+    });
+}
+
+#[test]
 fn event_stays_open_without_remote_db() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
