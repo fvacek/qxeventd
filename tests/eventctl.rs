@@ -1523,3 +1523,106 @@ fn late_entry_changed_only_by_author_or_organizer_while_pending() {
         assert_eq!(res, RpcValue::from(true));
     });
 }
+
+fn late_entries_request(event_id: i64, method: &str, param: &str, user: &str, access: AccessLevel) -> RpcMessage {
+    request(&format!("eventctl/{event_id}/lateEntries"), method, param, user, access)
+}
+
+async fn qxchanges_count(client: &mut TestClient, event_id: i64) -> i64 {
+    let res = client.call(request(&format!("eventctl/{event_id}/sql"), "query", r#"["SELECT count(*) FROM qxchanges",{}]"#, "fanda", AccessLevel::Read)).await.unwrap();
+    res.as_map()["rows"].as_list()[0].as_list()[0].as_int()
+}
+
+#[test]
+fn late_entries_in_replica_mode_are_stored_in_feed() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        let api_token = read_event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["api_token"].as_str().to_string();
+        // a late entry replicated from the master DB
+        let existing_id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap().as_int();
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        let qxchanges_before = qxchanges_count(&mut client, event_id).await;
+        client.signals.clear();
+        client.broker_requests.clear();
+
+        // the master DB is not reachable, the updates are queued
+        assert_eq!(update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap(), RpcValue::from(1));
+        let size_chng: Vec<_> = client.signals.iter()
+            .filter(|sig| sig.method() == Some("sizeChng"))
+            .map(|sig| (sig.shv_path().unwrap_or_default().to_string(), sig.param().cloned().unwrap_or_else(RpcValue::null)))
+            .collect();
+        assert_eq!(size_chng, [(format!("eventctl/{event_id}/lateEntries"), RpcValue::from(1))]);
+        assert_eq!(update_late_entry(&mut client, event_id, &change_entry(2, existing_id, 5), "olga").await.unwrap(), RpcValue::from(true));
+        assert_eq!(update_late_entry(&mut client, event_id, &drop_entry(2, existing_id), "eve@example.com").await.unwrap(), RpcValue::from(true));
+        assert!(client.broker_requests.is_empty(), "{:?}", client.broker_requests);
+        assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before);
+
+        // unauthorized users are refused, the changes themselves are checked by QuickEvent
+        assert_permission_denied(update_late_entry(&mut client, event_id, &new_entry(2, 5), "qxanonymous").await);
+        assert_permission_denied(update_late_entry(&mut client, event_id, &new_entry(2, 5), "bob").await);
+        assert_error_contains(update_late_entry(&mut client, event_id, r#"{"stage_id":2}"#, "eve@example.com").await, "Run or Class ID is required");
+        assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before);
+
+        // QuickEvent reads the feed
+        let call = async |client: &mut TestClient, method: &str, param: &str| {
+            client.call(with_api_token(late_entries_request(event_id, method, param, "qe", AccessLevel::Read), &api_token)).await.unwrap()
+        };
+        assert_eq!(call(&mut client, "size", "").await, RpcValue::from(3));
+        let records = call(&mut client, "read", "[0,10]").await;
+        let records = records.as_list();
+        assert_eq!(records.len(), 3);
+        let record = |ix: usize| records[ix].as_map();
+        assert_eq!(record(0)["id"], RpcValue::from(1));
+        assert_eq!(record(0)["user_id"].as_str(), "eve@example.com");
+        assert_eq!(record(0)["stage_id"], RpcValue::from(3));
+        assert!(record(0)["change_id"].is_null());
+        assert_eq!(record(0)["late_entry"].to_cpon(), r#"{"kind":{"NewEntry":{"classId":6}},"lastname":"Novak"}"#);
+        assert!(record(0)["created"].to_cpon().starts_with("d\""), "{}", record(0)["created"].to_cpon());
+        assert_eq!(record(1)["user_id"].as_str(), "olga");
+        assert_eq!(record(1)["change_id"], RpcValue::from(existing_id));
+        assert_eq!(record(1)["late_entry"].as_map()["lastname"].as_str(), "Dvorak");
+        assert_eq!(record(2)["change_id"], RpcValue::from(existing_id));
+        assert!(record(2)["late_entry"].is_null());
+        let res = call(&mut client, "read", "[1,1]").await;
+        assert_eq!(res.as_list().iter().map(|r| r.as_map()["id"].as_int()).collect::<Vec<_>>(), [2]);
+
+        // consumed records are trimmed, the size stays
+        assert_eq!(call(&mut client, "trim", "2").await, RpcValue::from(2));
+        let res = call(&mut client, "read", "[0,10]").await;
+        assert_eq!(res.as_list().iter().map(|r| r.as_map()["id"].as_int()).collect::<Vec<_>>(), [3]);
+        assert_eq!(call(&mut client, "size", "").await, RpcValue::from(3));
+        update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
+        assert_eq!(call(&mut client, "size", "").await, RpcValue::from(4));
+    });
+}
+
+#[test]
+fn late_entries_feed_access_rights() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+
+        let res = client.call(request(&format!("eventctl/{event_id}"), "ls", "", "fanda", AccessLevel::Browse)).await.unwrap();
+        assert!(res.to_cpon().contains(r#""lateEntries""#), "{}", res.to_cpon());
+        let res = client.call(late_entries_request(event_id, "dir", "", "fanda", AccessLevel::Browse)).await.unwrap().to_cpon();
+        for method in ["size", "read", "trim", "sizeChng"] {
+            assert!(res.contains(&format!(r#""{method}""#)), "{method}: {res}");
+        }
+
+        for (method, param) in [("size", ""), ("read", "[0,10]"), ("trim", "0")] {
+            // neither a competitor nor an organizer member can access the feed
+            for user in ["eve@example.com", "olga", "qxanonymous"] {
+                assert_permission_denied(client.call(late_entries_request(event_id, method, param, user, AccessLevel::Read)).await);
+            }
+            client.call(late_entries_request(event_id, method, param, "fanda", AccessLevel::Read)).await.expect("owner");
+            client.call(late_entries_request(event_id, method, param, "admin", AccessLevel::Service)).await.expect("admin");
+        }
+        assert!(client.call(late_entries_request(event_id, "read", "[-1,10]", "fanda", AccessLevel::Read)).await.is_err());
+        assert!(client.call(late_entries_request(event_id, "write", "", "fanda", AccessLevel::Read)).await.is_err());
+
+        // the feed is a part of the opened event API
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+        assert_error_contains(client.call(late_entries_request(event_id, "size", "", "fanda", AccessLevel::Read)).await, "not open");
+    });
+}

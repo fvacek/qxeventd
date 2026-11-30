@@ -18,7 +18,7 @@ use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
 use crate::qe::EventConfig;
-use crate::remotedbsqlapi::RemoteEventSqlApi;
+use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_READ, META_FEED_SIZE, META_FEED_TRIM, SIG_SIZE_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
@@ -31,6 +31,7 @@ enum EventCtlNode {
     EventSqlApi(EventId),
     PushEventDbFileNode(EventId),
     PullEventDbFileNode(EventId),
+    LateEntriesNode(EventId),
 }
 
 impl EventCtlNode {
@@ -47,6 +48,7 @@ impl EventCtlNode {
             "sql" => Ok(Self::EventSqlApi(event_id)),
             "pushDb" => Ok(Self::PushEventDbFileNode(event_id)),
             "pullDb" => Ok(Self::PullEventDbFileNode(event_id)),
+            "lateEntries" => Ok(Self::LateEntriesNode(event_id)),
             _ => Err(anyhow::anyhow!("invalid path: {}", path))
         }
     }
@@ -130,6 +132,7 @@ struct ListEventsResult {
 /// | `eventctl/<id>/config/**` | `set` (Master DB mode only)                               | ✓            | ✓              | Write     | Write                | Write   |
 /// | `eventctl/<id>/pushDb` | `stat`, `size`, `crc`, `sha1`, `read`, `write`, `truncate`, `append`, `commit` | ✓            | ✓ | Service | Service              | Service |
 /// | `eventctl/<id>/pullDb` | `stat`, `size`, `crc`, `sha1`, `read`, `snapshot`            | ✓            | ✓              | ✓         | Service              | Service |
+/// | `eventctl/<id>/lateEntries` | `size`, `read`, `trim`                                  | ✓            | ✓              | Service   | Service              | Service |
 ///
 /// ¹ Only the caller's own pending late entries can be changed.
 ///
@@ -493,7 +496,7 @@ pub(crate) async fn request_handler(
             match Method::from_request(&rq) {
                 Method::Dir(dir) => dir.resolve(EVENTCTL_NODE_METHODS),
                 Method::Ls(ls) => ls.resolve(EVENTCTL_NODE_METHODS, async move || {
-                    Ok(vec!["config".into(), "sql".into(), "pushDb".into(), "pullDb".into()])
+                    Ok(vec!["config".into(), "sql".into(), "pushDb".into(), "pullDb".into(), "lateEntries".into()])
                 }),
                 Method::Other(m) => {
                     let method = m.method();
@@ -517,13 +520,15 @@ pub(crate) async fn request_handler(
                                 };
                                 app_state.read().await.opened_event_status(event_id).await.map_err(anyhow_to_rpc_error)?;
                                 let db_mode = State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
-                                // Replica writes go to the remote master DB; Master writes go to the local event DB.
-                                let qxsql: Box<dyn QxSqlApiRecChng> = match db_mode {
-                                    EventDbMode::Replica => Box::new(RemoteEventSqlApi::new(event_id, client_cmd_tx.clone())),
-                                    EventDbMode::Master => Box::new(LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone())),
-                                    _ => return Err(str_to_rpc_error(&format!("Late entries cannot be updated in {db_mode:?} DB mode"))),
-                                };
-                                check_late_entry_change(qxsql.as_ref(), &params, &role).await?;
+                                if !matches!(db_mode, EventDbMode::Master | EventDbMode::Replica) {
+                                    return Err(str_to_rpc_error(&format!("Late entries cannot be updated in {db_mode:?} DB mode")));
+                                }
+                                if db_mode == EventDbMode::Replica {
+                                    // QuickEvent picks the update up from the late entries feed, checks it and applies it to the master DB.
+                                    return append_late_entry_update(&app_state, event_id, params, user_id, &client_cmd_tx).await;
+                                }
+                                let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
+                                check_late_entry_change(&qxsql, &params, &role).await?;
                                 if let Some(qxchange_id) = params.change_id {
                                     if params.late_entry.is_none() {
                                         // delete existing record with no changes
@@ -717,6 +722,35 @@ pub(crate) async fn request_handler(
                 }
             }
         }
+        EventCtlNode::LateEntriesNode(event_id) => {
+            const LATE_ENTRIES_FEED_NODE_METHODS: &[MetaMethod] = &[
+                META_METHOD_DIR, META_METHOD_LS, META_FEED_SIZE, META_FEED_READ, META_FEED_TRIM,
+            ];
+            let methods = LATE_ENTRIES_FEED_NODE_METHODS;
+            match Method::from_request(&rq) {
+                Method::Dir(dir) => dir.resolve(methods),
+                Method::Ls(ls) => ls.resolve(methods, async move || Ok(vec![])),
+                Method::Other(m) => {
+                    let op = match FeedOp::from_request(m.method(), rq.param().unwrap_or_default()) {
+                        Some(Ok(op)) => op,
+                        Some(Err(err)) => return resolve_error(&m, methods, err),
+                        None => return err_unresolved_request(),
+                    };
+                    let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), m.method().to_owned(), methods).await;
+                    m.resolve(rights, async move || {
+                        let event = State::opened_event(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+                        let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
+                        let result = match op {
+                            FeedOp::Size => qefeed::late_entries_size(&db).await.map(RpcValue::from),
+                            FeedOp::Read { offset, count } => qefeed::read_late_entry_updates(&db, offset, count).await
+                                .map(|updates| updates.iter().map(LateEntryUpdate::to_rpcvalue).collect::<Vec<_>>().into()),
+                            FeedOp::Trim { offset } => qefeed::trim_late_entry_updates(&db, offset).await.map(RpcValue::from),
+                        };
+                        result.map_err(anyhow_to_rpc_error)
+                    })
+                }
+            }
+        }
         EventCtlNode::PullEventDbFileNode(event_id) => {
             const METH_PULL_DB_SNAPSHOT: &str = "snapshot";
             const PULL_EVENT_DB_FILE_NODE_METHODS: &[MetaMethod] = &[
@@ -782,6 +816,31 @@ struct LateEntryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issuer: Option<String>,
 }
+/// Appends the late entry update to the event's late entries feed and emits its new size.
+/// Returns the ID of the appended record for a new late entry, `true` for a change of an existing one.
+async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId, params: LateEntryParams, user_id: String, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
+    if params.change_id.is_none() && params.late_entry.is_none() {
+        return Err(str_to_rpc_error("Run or Class ID is required"));
+    }
+    let update = LateEntryUpdate {
+        id: 0,
+        created: chrono::Utc::now().fixed_offset(),
+        user_id,
+        stage_id: params.stage_id,
+        change_id: params.change_id,
+        late_entry: params.late_entry,
+    };
+    let event = State::opened_event(app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+    let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
+    let id = qefeed::append_late_entry_update(&db, &update).await.map_err(anyhow_to_rpc_error)?;
+    let message = RpcMessage::new_signal_with_source(format!("eventctl/{event_id}/lateEntries"), SIG_SIZE_CHNG, qefeed::METH_SIZE)
+        .with_param(id);
+    if let Err(err) = client_cmd_tx.send_message(message) {
+        warn!("Failed to send {SIG_SIZE_CHNG} signal for event {event_id}: {err}");
+    }
+    Ok(if update.change_id.is_some() { RpcValue::from(true) } else { RpcValue::from(id) })
+}
+
 /// Table and id of the run or class the late entry is about.
 fn late_entry_target(late_entry: &LateEntry) -> (&'static str, i64) {
     match late_entry.kind {
@@ -794,7 +853,7 @@ fn late_entry_target(late_entry: &LateEntry) -> (&'static str, i64) {
 /// - an existing change can be changed or dropped only by its author or an event organizer, and only while Pending,
 /// - a change stays about the same run or class,
 /// - late entries can be made only for an existing stage that is not run yet, not before the event's current stage.
-async fn check_late_entry_change(qxsql: &dyn QxSqlApiRecChng, params: &LateEntryParams, role: &EventRole) -> Result<(), RpcError> {
+async fn check_late_entry_change(qxsql: &LocalEventSqlApi, params: &LateEntryParams, role: &EventRole) -> Result<(), RpcError> {
     let stage = if let Some(change_id) = params.change_id {
         let result = qxsql.query(
             "SELECT user_id, status, stage_id, foreign_table, foreign_id FROM qxchanges WHERE id = :id AND data_type = 'LateEntry'",

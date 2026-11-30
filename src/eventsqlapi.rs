@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use anyhow::anyhow;
 use async_sqlite::Pool;
 use async_trait::async_trait;
 use qxsql::sql::{ExecResult, QueryResult, RecChng};
 use qxsql::sql::Record;
 use shvclient::ClientCommandSender;
 use crate::localdbsqlapi::LocalDbSqlApi;
-use crate::state::{EventId, OpenEventCtl, SharedAppState};
+use crate::state::{EventId, OpenEventCtl, SharedAppState, State};
 
 pub struct LocalEventSqlApi {
     event_id: EventId,
@@ -26,9 +25,7 @@ impl LocalEventSqlApi {
     /// The app state lock is released when this returns, it must not be held during
     /// [`OpenEventCtl::use_db`] usage, see [`OpenEventCtl`].
     async fn opened_event(&self) -> anyhow::Result<Arc<OpenEventCtl>> {
-        self.app_state.read().await.open_events.get(&self.event_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("Event id: {} is not open.", self.event_id))
+        State::opened_event(&self.app_state, self.event_id).await
     }
     /// See [`LocalDbSqlApi::query_read_only`].
     pub async fn query_read_only(&self, query: &str, params: Option<&Record>) -> anyhow::Result<QueryResult> {

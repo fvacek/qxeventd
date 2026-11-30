@@ -49,7 +49,7 @@ impl From<Data> for DbValue {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RpcTypeStr)]
 pub enum LateEntryKind {
     Update {
         #[serde(rename = "runId")]
@@ -65,7 +65,7 @@ pub enum LateEntryKind {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RpcTypeStr)]
 pub struct LateEntry {
     pub kind: LateEntryKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]

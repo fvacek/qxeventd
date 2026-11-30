@@ -30,6 +30,7 @@ use crate::eventdb::{import_event_db_file, migrate_event_db};
 use crate::eventsqlapi::LocalEventSqlApi;
 use crate::generate_api_token;
 use crate::global_config;
+use crate::qefeed::open_qefeed_db;
 use crate::qxeventconfig::QxEventConfig;
 use crate::rpctype::{RecordChange, RpcTypeStr};
 use crate::rpcvalueext::RpcValueExt;
@@ -190,6 +191,14 @@ impl State {
     pub async fn event_db_mode(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<EventDbMode> {
         let record = Self::event_record(app_state, event_id).await?;
         Ok(record.read().await.db_mode)
+    }
+
+    /// The event, if it is open. The app state lock is released when this returns, it must not be held
+    /// during [`OpenEventCtl::use_db`] usage, see [`OpenEventCtl`].
+    pub async fn opened_event(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<Arc<OpenEventCtl>> {
+        app_state.read().await.open_events.get(&event_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Event id: {event_id} is not open."))
     }
 
     async fn forget_event_record(app_state: &SharedAppState, event_id: EventId) {
@@ -457,7 +466,16 @@ pub(crate) async fn open_event(app_state: SharedAppState, event_id: EventId, rpc
     let event_record = state.load_event_record(event_id).await?;
     let db_file = format!("{}/{event_id}/event.qbe", global_config().data_dir);
     let pool = migrate_event_db(&db_file, &event_record, rpc_client.clone()).await?;
-    let event = Arc::new(OpenEventCtl::new(pool));
+    let qefeed_db = match open_qefeed_db(&qefeed_db_file(event_id)).await {
+        Ok(qefeed_db) => qefeed_db,
+        Err(err) => {
+            if let Err(close_err) = close_event_db(&pool).await {
+                error!("Failed to close event {event_id} DB: {close_err}");
+            }
+            return Err(err);
+        }
+    };
+    let event = Arc::new(OpenEventCtl::new(pool, qefeed_db));
     state.open_events.insert(event_id, event.clone());
     drop(state);
 
@@ -746,6 +764,8 @@ impl EventRecord {
 pub(crate) struct OpenEventCtl {
     /// Use it via [`OpenEventCtl::use_db`] only, so the pool cannot be closed under a running statement.
     db: async_sqlite::Pool,
+    /// QuickEvent feed DB, see [`crate::qefeed`]. Use it via [`OpenEventCtl::use_qefeed_db`] only, like `db`.
+    qefeed_db: async_sqlite::Pool,
     pub open_at: DateTime<chrono::Utc>,
     /// Time of last DB use in Unix msec, the event expires after a period of inactivity.
     touched_at_ms: AtomicI64,
@@ -770,10 +790,11 @@ impl std::ops::Deref for EventDbUsage<'_> {
 }
 
 impl OpenEventCtl {
-    fn new(db: async_sqlite::Pool) -> Self {
+    fn new(db: async_sqlite::Pool, qefeed_db: async_sqlite::Pool) -> Self {
         let now = chrono::Utc::now();
         Self {
             db,
+            qefeed_db,
             open_at: now,
             touched_at_ms: AtomicI64::new(now.timestamp_millis()),
             usage: RwLock::new(false),
@@ -799,14 +820,26 @@ impl OpenEventCtl {
         self.touch();
         Ok(EventDbUsage { _usage: usage, db: &self.db })
     }
-    /// Waits for running DB usages, then checkpoints WAL and closes the DB pool.
+    /// Like [`OpenEventCtl::use_db`], for the QuickEvent feed DB.
+    pub async fn use_qefeed_db(&self) -> anyhow::Result<EventDbUsage<'_>> {
+        let usage = self.usage.read().await;
+        if *usage {
+            bail!("Event is closed");
+        }
+        self.touch();
+        Ok(EventDbUsage { _usage: usage, db: &self.qefeed_db })
+    }
+    /// Waits for running DB usages, then checkpoints WAL and closes the DB pools.
     async fn close(&self) -> anyhow::Result<()> {
         let mut closed = self.usage.write().await;
         if *closed {
             return Ok(());
         }
         *closed = true;
-        close_event_db(&self.db).await
+        let qefeed_result = close_event_db(&self.qefeed_db).await
+            .map_err(|e| e.context("Failed to close qefeed DB"));
+        close_event_db(&self.db).await?;
+        qefeed_result
     }
 }
 
@@ -826,6 +859,11 @@ fn deflate_file(in_file: &str, zlib_file: &str) -> std::io::Result<()> {
 
 fn event_db_file(event_id: EventId) -> String {
     format!("{}/{event_id}/event.qbe", global_config().data_dir)
+}
+
+/// QuickEvent feed DB, see [`crate::qefeed`].
+fn qefeed_db_file(event_id: EventId) -> String {
+    format!("{}/{event_id}/qefeed.sqlite", global_config().data_dir)
 }
 
 /// File backing the pushDb file node, it is located next to the event database,
@@ -877,7 +915,8 @@ mod tests {
 
     async fn memory_event() -> OpenEventCtl {
         let pool = async_sqlite::PoolBuilder::new().path(":memory:").open().await.unwrap();
-        OpenEventCtl::new(pool)
+        let qefeed_pool = async_sqlite::PoolBuilder::new().path(":memory:").open().await.unwrap();
+        OpenEventCtl::new(pool, qefeed_pool)
     }
 
     #[test]

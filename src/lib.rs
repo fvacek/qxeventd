@@ -23,6 +23,8 @@ mod state;
 pub mod config;
 mod migrate;
 mod localdbsqlapi;
+// Late entries in Replica mode go to the qefeed DB now, kept for remote master DB access.
+#[allow(dead_code)]
 mod remotedbsqlapi;
 mod eventsqlapi;
 mod appnode;
@@ -32,6 +34,7 @@ mod filenode;
 mod qxchange;
 mod qxeventconfig;
 mod qe;
+mod qefeed;
 
 pub use eventctlnode::QX_API_TOKEN;
 pub use filenode::FileStat;
