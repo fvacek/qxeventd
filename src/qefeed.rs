@@ -7,9 +7,9 @@
 //! local master DB by qxeventd itself, see [`crate::eventctlnode::replay_queued_late_entries`].
 //!
 //! The table is a record log, like a file it can only be appended. Record IDs are increasing and
-//! never reused, a record with ID `n` is at offset `n - 1`. The last ID is the ID of the last
-//! record ever appended, it is not the number of records available, because trimmed records are gone.
-//! A consumer reads records from its offset and trims the consumed ones.
+//! never reused. The last ID is the ID of the last record ever appended, it is not the number
+//! of records available, because trimmed records are gone.
+//! A consumer reads records with IDs above the last ID it has seen and trims the consumed ones.
 
 use std::path::Path;
 
@@ -100,14 +100,14 @@ pub async fn late_entries_last_id(db: &Pool) -> anyhow::Result<i64> {
     Ok(size.unwrap_or(0))
 }
 
-/// Up to `count` records after `offset` (with ID greater than `offset`), at most [`MAX_READ_RECORDS`].
+/// Up to `count` records with ID greater than `ids_above`, at most [`MAX_READ_RECORDS`].
 /// Trimmed records are skipped.
-pub async fn read_late_entry_updates(db: &Pool, offset: i64, count: i64) -> anyhow::Result<Vec<LateEntryUpdate>> {
+pub async fn read_late_entry_updates(db: &Pool, ids_above: i64, count: i64) -> anyhow::Result<Vec<LateEntryUpdate>> {
     let count = count.min(MAX_READ_RECORDS);
     let rows = db.conn(move |conn| {
         let mut stmt = conn.prepare(
             "SELECT id, created, user_id, stage_id, change_id, late_entry FROM lateentries WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-        stmt.query_map([offset, count], |row| Ok((
+        stmt.query_map([ids_above, count], |row| Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
@@ -130,10 +130,10 @@ pub async fn read_late_entry_updates(db: &Pool, offset: i64, count: i64) -> anyh
         .collect()
 }
 
-/// Removes records up to `offset` (with ID not greater than `offset`), returns the number of removed records.
+/// Removes records with ID not greater than `up_to_id`, returns the number of removed records.
 /// The last ID is not changed, IDs of removed records are not reused.
-pub async fn trim_late_entry_updates(db: &Pool, offset: i64) -> anyhow::Result<i64> {
-    let removed = db.conn(move |conn| conn.execute("DELETE FROM lateentries WHERE id <= ?1", [offset])).await?;
+pub async fn trim_late_entry_updates(db: &Pool, up_to_id: i64) -> anyhow::Result<i64> {
+    let removed = db.conn(move |conn| conn.execute("DELETE FROM lateentries WHERE id <= ?1", [up_to_id])).await?;
     Ok(removed as i64)
 }
 
@@ -143,7 +143,7 @@ pub const METH_TRIM: &str = "trim";
 pub const SIG_LAST_ID_CHNG: &str = "lastIdChng";
 
 pub const LAST_ID_RESULT: &str = "i(0,)";
-pub const READ_PARAM: &str = "[i(0,):offset,i(0,):count]";
+pub const READ_PARAM: &str = "[i(0,):idsAbove,i(0,):count]";
 pub const TRIM_PARAM: &str = "i(0,)";
 
 pub const META_FEED_LAST_ID: MetaMethod = MetaMethod::new_static(
@@ -162,8 +162,8 @@ pub const META_FEED_TRIM: MetaMethod = MetaMethod::new_static(
 #[derive(Debug, PartialEq, Eq)]
 pub enum FeedOp {
     LastId,
-    Read { offset: i64, count: i64 },
-    Trim { offset: i64 },
+    Read { ids_above: i64, count: i64 },
+    Trim { up_to_id: i64 },
 }
 
 impl FeedOp {
@@ -172,16 +172,16 @@ impl FeedOp {
         Some(match method {
             METH_LAST_ID => Ok(Self::LastId),
             METH_READ => Self::parse_read(param),
-            METH_TRIM => non_negative("trim offset", param).map(|offset| Self::Trim { offset }),
+            METH_TRIM => non_negative("trim up_to_id", param).map(|up_to_id| Self::Trim { up_to_id }),
             _ => return None,
         })
     }
 
     fn parse_read(param: &RpcValue) -> anyhow::Result<Self> {
-        let [offset, count] = param.as_list().as_slice() else {
+        let [ids_above, count] = param.as_list().as_slice() else {
             bail!("Invalid {METH_READ} param, list of 2 items expected, got: {}", param.to_cpon());
         };
-        Ok(Self::Read { offset: non_negative("read offset", offset)?, count: non_negative("read count", count)? })
+        Ok(Self::Read { ids_above: non_negative("read ids_above", ids_above)?, count: non_negative("read count", count)? })
     }
 }
 
@@ -263,8 +263,8 @@ mod tests {
             FeedOp::from_request(method, &param).expect("feed method")
         };
         assert_eq!(op(METH_LAST_ID, "").unwrap(), FeedOp::LastId);
-        assert_eq!(op(METH_READ, "[1,2]").unwrap(), FeedOp::Read { offset: 1, count: 2 });
-        assert_eq!(op(METH_TRIM, "3").unwrap(), FeedOp::Trim { offset: 3 });
+        assert_eq!(op(METH_READ, "[1,2]").unwrap(), FeedOp::Read { ids_above: 1, count: 2 });
+        assert_eq!(op(METH_TRIM, "3").unwrap(), FeedOp::Trim { up_to_id: 3 });
         for (method, param) in [(METH_READ, ""), (METH_READ, "[1]"), (METH_READ, "[-1,2]"), (METH_READ, "[1,-2]"), (METH_TRIM, ""), (METH_TRIM, "-1")] {
             assert!(op(method, param).is_err(), "{method} {param}");
         }

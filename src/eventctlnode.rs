@@ -711,9 +711,9 @@ pub(crate) async fn request_handler(
                         let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
                         let result = match op {
                             FeedOp::LastId => qefeed::late_entries_last_id(&db).await.map(RpcValue::from),
-                            FeedOp::Read { offset, count } => qefeed::read_late_entry_updates(&db, offset, count).await
+                            FeedOp::Read { ids_above, count } => qefeed::read_late_entry_updates(&db, ids_above, count).await
                                 .map(|updates| updates.iter().map(LateEntryUpdate::to_rpcvalue).collect::<Vec<_>>().into()),
-                            FeedOp::Trim { offset } => qefeed::trim_late_entry_updates(&db, offset).await.map(RpcValue::from),
+                            FeedOp::Trim { up_to_id } => qefeed::trim_late_entry_updates(&db, up_to_id).await.map(RpcValue::from),
                         };
                         result.map_err(anyhow_to_rpc_error)
                     })
