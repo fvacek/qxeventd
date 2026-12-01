@@ -100,6 +100,12 @@ pub async fn late_entries_last_id(db: &Pool) -> anyhow::Result<i64> {
     Ok(size.unwrap_or(0))
 }
 
+/// Number of records available for reading, trimmed records are not counted.
+pub async fn late_entries_count(db: &Pool) -> anyhow::Result<i64> {
+    let count = db.conn(|conn| conn.query_row("SELECT COUNT(*) FROM lateentries", [], |row| row.get(0))).await?;
+    Ok(count)
+}
+
 /// Up to `count` records with ID greater than `ids_above`, at most [`MAX_READ_RECORDS`].
 /// Trimmed records are skipped.
 pub async fn read_late_entry_updates(db: &Pool, ids_above: i64, count: i64) -> anyhow::Result<Vec<LateEntryUpdate>> {
@@ -138,6 +144,7 @@ pub async fn trim_late_entry_updates(db: &Pool, up_to_id: i64) -> anyhow::Result
 }
 
 pub const METH_LAST_ID: &str = "lastId";
+pub const METH_COUNT: &str = "count";
 pub const METH_READ: &str = "read";
 pub const METH_TRIM: &str = "trim";
 pub const SIG_LAST_ID_CHNG: &str = "lastIdChng";
@@ -149,6 +156,9 @@ pub const TRIM_PARAM: &str = "i(0,)";
 pub const META_FEED_LAST_ID: MetaMethod = MetaMethod::new_static(
     METH_LAST_ID, Flags::IsGetter.union(Flags::UserIDRequired), AccessLevel::Service, "n", LAST_ID_RESULT,
     &[(SIG_LAST_ID_CHNG, Some(LAST_ID_RESULT))], "",
+);
+pub const META_FEED_COUNT: MetaMethod = MetaMethod::new_static(
+    METH_COUNT, Flags::IsGetter.union(Flags::UserIDRequired), AccessLevel::Service, "n", "i(0,)", &[], "",
 );
 pub const META_FEED_READ: MetaMethod = MetaMethod::new_static(
     METH_READ, Flags::LargeResultHint.union(Flags::UserIDRequired), AccessLevel::Service, READ_PARAM,
@@ -162,6 +172,7 @@ pub const META_FEED_TRIM: MetaMethod = MetaMethod::new_static(
 #[derive(Debug, PartialEq, Eq)]
 pub enum FeedOp {
     LastId,
+    Count,
     Read { ids_above: i64, count: i64 },
     Trim { up_to_id: i64 },
 }
@@ -171,6 +182,7 @@ impl FeedOp {
     pub fn from_request(method: &str, param: &RpcValue) -> Option<anyhow::Result<Self>> {
         Some(match method {
             METH_LAST_ID => Ok(Self::LastId),
+            METH_COUNT => Ok(Self::Count),
             METH_READ => Self::parse_read(param),
             METH_TRIM => non_negative("trim up_to_id", param).map(|up_to_id| Self::Trim { up_to_id }),
             _ => return None,
@@ -227,6 +239,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let db = open_qefeed_db(&dir.path().join("1/qefeed.sqlite").to_string_lossy()).await.unwrap();
             assert_eq!(late_entries_last_id(&db).await.unwrap(), 0);
+            assert_eq!(late_entries_count(&db).await.unwrap(), 0);
             assert!(read_late_entry_updates(&db, 0, 10).await.unwrap().is_empty());
 
             let updates = [update(None, Some(new_entry(5))), update(Some(7), Some(new_entry(5))), update(Some(7), None)];
@@ -234,6 +247,7 @@ mod tests {
                 assert_eq!(append_late_entry_update(&db, update).await.unwrap(), ix as i64 + 1);
             }
             assert_eq!(late_entries_last_id(&db).await.unwrap(), 3);
+            assert_eq!(late_entries_count(&db).await.unwrap(), 3);
 
             let read = read_late_entry_updates(&db, 0, 10).await.unwrap();
             let expected: Vec<_> = updates.iter().enumerate().map(|(ix, u)| LateEntryUpdate { id: ix as i64 + 1, ..u.clone() }).collect();
@@ -243,9 +257,11 @@ mod tests {
 
             // trimmed records are gone, but the last ID and IDs stay
             assert_eq!(trim_late_entry_updates(&db, 2).await.unwrap(), 2);
+            assert_eq!(late_entries_count(&db).await.unwrap(), 1);
             assert_eq!(read_late_entry_updates(&db, 0, 10).await.unwrap(), expected[2..]);
             assert_eq!(trim_late_entry_updates(&db, 3).await.unwrap(), 1);
             assert_eq!(late_entries_last_id(&db).await.unwrap(), 3);
+            assert_eq!(late_entries_count(&db).await.unwrap(), 0);
             assert_eq!(append_late_entry_update(&db, &updates[0]).await.unwrap(), 4);
             db.close().await.unwrap();
 
@@ -263,6 +279,7 @@ mod tests {
             FeedOp::from_request(method, &param).expect("feed method")
         };
         assert_eq!(op(METH_LAST_ID, "").unwrap(), FeedOp::LastId);
+        assert_eq!(op(METH_COUNT, "").unwrap(), FeedOp::Count);
         assert_eq!(op(METH_READ, "[1,2]").unwrap(), FeedOp::Read { ids_above: 1, count: 2 });
         assert_eq!(op(METH_TRIM, "3").unwrap(), FeedOp::Trim { up_to_id: 3 });
         for (method, param) in [(METH_READ, ""), (METH_READ, "[1]"), (METH_READ, "[-1,2]"), (METH_READ, "[1,-2]"), (METH_TRIM, ""), (METH_TRIM, "-1")] {

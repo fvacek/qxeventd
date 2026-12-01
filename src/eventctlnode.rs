@@ -18,7 +18,7 @@ use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
 use crate::qe::EventConfig;
-use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
+use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
@@ -693,7 +693,7 @@ pub(crate) async fn request_handler(
         }
         EventCtlNode::LateEntriesNode(event_id) => {
             const LATE_ENTRIES_FEED_NODE_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR, META_METHOD_LS, META_FEED_LAST_ID, META_FEED_READ, META_FEED_TRIM,
+                META_METHOD_DIR, META_METHOD_LS, META_FEED_LAST_ID, META_FEED_COUNT, META_FEED_READ, META_FEED_TRIM,
             ];
             let methods = LATE_ENTRIES_FEED_NODE_METHODS;
             match Method::from_request(&rq) {
@@ -711,6 +711,7 @@ pub(crate) async fn request_handler(
                         let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
                         let result = match op {
                             FeedOp::LastId => qefeed::late_entries_last_id(&db).await.map(RpcValue::from),
+                            FeedOp::Count => qefeed::late_entries_count(&db).await.map(RpcValue::from),
                             FeedOp::Read { ids_above, count } => qefeed::read_late_entry_updates(&db, ids_above, count).await
                                 .map(|updates| updates.iter().map(LateEntryUpdate::to_rpcvalue).collect::<Vec<_>>().into()),
                             FeedOp::Trim { up_to_id } => qefeed::trim_late_entry_updates(&db, up_to_id).await.map(RpcValue::from),
