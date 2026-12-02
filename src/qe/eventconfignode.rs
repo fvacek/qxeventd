@@ -252,7 +252,7 @@ pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: Event
                         // reload, other values can depend on the changed one, stages on stageCount for example
                         let config = EventConfig::load(&sql_api).await.map_err(anyhow_to_rpc_error)?;
                         let config_path = format!("eventctl/{event_id}/config");
-                        client_cmd_tx.send_message(RpcMessage::new_signal(&format!("{config_path}/{path}"), SIG_CHNG).with_param(node.get(&config)))
+                        client_cmd_tx.send_message(RpcMessage::new_signal(format!("{config_path}/{path}"), SIG_CHNG).with_param(node.get(&config)))
                             .map_err(|err| anyhow_to_rpc_error(err.into()))?;
                         client_cmd_tx.send_message(RpcMessage::new_signal(&config_path, SIG_CHNG).with_param(config.to_rpcvalue()))
                             .map_err(|err| anyhow_to_rpc_error(err.into()))?;

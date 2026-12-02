@@ -32,6 +32,7 @@ mod eventctlnode;
 mod eventdb;
 mod filenode;
 mod qxchange;
+mod runchange;
 mod qxeventconfig;
 mod qe;
 mod qefeed;

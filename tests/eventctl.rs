@@ -1685,3 +1685,85 @@ fn late_entries_queued_in_replica_mode_are_applied_when_closed_event_is_opened()
         assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
     });
 }
+
+async fn update_run(client: &mut TestClient, event_id: i64, param: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
+    client.call(request(&format!("eventctl/{event_id}"), "updateRun", param, user, AccessLevel::Read)).await
+}
+
+/// Like [`open_event_for_late_entries`], with run 10 of competitor 1 and run 11 without a competitor.
+async fn open_event_with_runs(client: &mut TestClient) -> i64 {
+    let event_id = open_event_for_late_entries(client).await;
+    for sql in [
+        "INSERT INTO competitors (id, firstName, lastName, registration) VALUES (1, 'Jan', 'Novak', 'ABC1234')",
+        "INSERT INTO runs (id, competitorId, stageId, siId, startTimeMs) VALUES (10, 1, 2, 777, 60000), (11, NULL, 2, 888, 0)",
+    ] {
+        client.call(request(&format!("eventctl/{event_id}/sql"), "exec", &format!(r#"["{sql}",{{}}]"#), "fanda", AccessLevel::Read)).await.unwrap();
+    }
+    client.signals.clear();
+    event_id
+}
+
+async fn read_run(client: &mut TestClient, event_id: i64, run_id: i64) -> String {
+    let sql = format!(r#"["SELECT lastName, registration, runs.siId, startTimeMs, finishTimeMs, timeMs, misPunch, disqualified FROM runs LEFT JOIN competitors ON competitors.id = competitorId WHERE runs.id = {run_id}",{{}}]"#);
+    let res = client.call(request(&format!("eventctl/{event_id}/sql"), "query", &sql, "fanda", AccessLevel::Read)).await.unwrap();
+    res.as_map()["rows"].as_list()[0].to_cpon()
+}
+
+#[test]
+fn update_run_changes_run_and_competitor() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+
+        let param = r#"{"run_id":10,"run":{"siid":null,"finishtimems":100000,"timems":40000,"mispunch":true},"competitor":{"lastname":"Dvorak","registration":null}}"#;
+        assert_eq!(update_run(&mut client, event_id, param, "olga").await.unwrap(), RpcValue::from(true));
+        assert_eq!(read_run(&mut client, event_id, 10).await, r#"["Dvorak",null,null,60000,100000,40000,1,1]"#);
+
+        let recchngs = take_recchng_signals(&mut client, event_id);
+        let recchngs = recchngs.iter().map(|r| r.as_map()).map(|r| (r["table"].as_str(), r["id"].as_int(), r["op"].as_str(), r["record"].to_cpon())).collect::<Vec<_>>();
+        assert_eq!(recchngs, [
+            ("competitors", 1, "Update", r#"{"lastname":"Dvorak","registration":null}"#.to_string()),
+            ("runs", 10, "Update", r#"{"finishtimems":100000,"mispunch":true,"siid":null,"timems":40000}"#.to_string()),
+        ]);
+
+        // only the record with a change is updated
+        update_run(&mut client, event_id, r#"{"run_id":11,"run":{"siid":999}}"#, "fanda").await.unwrap();
+        assert_eq!(take_recchng_signals(&mut client, event_id).len(), 1);
+    });
+}
+
+#[test]
+fn rejected_update_run_changes_nothing() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+        let orig = read_run(&mut client, event_id, 10).await;
+
+        assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":10}"#, "olga").await, "Nothing to update");
+        assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":99,"run":{"siid":1}}"#, "olga").await, "does not exist");
+        assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":11,"run":{"siid":1},"competitor":{"lastname":"X"}}"#, "olga").await, "no competitor");
+        assert!(update_run(&mut client, event_id, r#"{"run_id":10,"run":{"stageid":1}}"#, "olga").await.is_err());
+
+        assert_eq!(read_run(&mut client, event_id, 10).await, orig);
+        assert!(take_recchng_signals(&mut client, event_id).is_empty());
+    });
+}
+
+#[test]
+fn update_run_only_by_organizer_in_master_mode() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+        let param = r#"{"run_id":10,"run":{"siid":1}}"#;
+
+        for user in ["eve@example.com", "qxanonymous"] {
+            assert_permission_denied(update_run(&mut client, event_id, param, user).await);
+        }
+        update_run(&mut client, event_id, param, "bob").await.expect_err("banned user");
+        update_run(&mut client, event_id, param, "olga").await.expect("organizer");
+        for mode in ["Replica", "ReadOnly"] {
+            set_db_mode(&mut client, event_id, mode, "fanda").await.unwrap();
+            assert_error_contains(update_run(&mut client, event_id, param, "olga").await, "cannot be updated");
+        }
+    });
+}

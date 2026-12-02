@@ -102,7 +102,7 @@ fn struct_attrs(attrs: &[Attribute]) -> syn::Result<StructAttrs> {
     Ok(res)
 }
 
-fn is_option(ty: &Type) -> bool {
+pub(crate) fn is_option(ty: &Type) -> bool {
     matches!(ty, Type::Path(TypePath { qself: None, path })
         if path.segments.last().is_some_and(|seg| seg.ident == "Option"
             && matches!(&seg.arguments, PathArguments::AngleBracketed(args)

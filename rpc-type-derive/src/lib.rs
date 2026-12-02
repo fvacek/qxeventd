@@ -40,6 +40,7 @@ use syn::{
 };
 
 mod record_change;
+use record_change::is_option;
 
 #[proc_macro_derive(RpcTypeStr)]
 pub fn derive_rpc_type_str(input: TokenStream) -> TokenStream {
@@ -109,6 +110,8 @@ fn type_parts(ty: &Type) -> Vec<proc_macro2::TokenStream> {
     {
         let args = args.args.iter().collect::<Vec<_>>();
         match (seg.ident.to_string().as_str(), &args[..]) {
+            // null and a missing field distinguished by Option<Option<T>> are the same `T|n` type
+            ("Option", [GenericArgument::Type(inner)]) if is_option(inner) => return type_parts(inner),
             ("Option", [GenericArgument::Type(inner)]) => {
                 let mut parts = type_parts(inner);
                 parts.push(quote! { "|n" });

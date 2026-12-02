@@ -17,6 +17,7 @@ use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
+use crate::runchange::RunChange;
 use crate::qe::EventConfig;
 use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
@@ -124,6 +125,7 @@ struct ListEventsResult {
 /// | `eventctl`          | `deleteEvent`                                                   | ✓            | ✗              | ✗         | ✗                    | ✗       |
 /// | `eventctl/<id>`     | `status`, `isOpen`, `eventDbMode`                               | ✓            | ✓              | ✓         | ✓                    | ✓       |
 /// | `eventctl/<id>`     | `updateLateEntry`                                               | ✓            | ✓              | ✓         | ✓ ¹                  | ✗       |
+/// | `eventctl/<id>`     | `updateRun` (Master DB mode only)                               | ✓            | ✓              | ✓         | Write                | Write   |
 /// | `eventctl/<id>`     | `close`                                                         | ✓            | ✓              | Service   | Service              | Service |
 /// | `eventctl/<id>`     | `setEventDbMode`                                                | ✓            | ✓              | Service   | Service              | Service |
 /// | `eventctl/<id>/sql` | `query`, `read`                                                 | ✓            | ✓              | ✓         | ✓                    | ✓       |
@@ -464,6 +466,7 @@ pub(crate) async fn request_handler(
         EventCtlNode::Event(event_id) => {
             const METH_EVENT_STATUS: &str = "status";
             const METH_EVENT_UPDATE_LATE_ENTRY: &str = "updateLateEntry";
+            const METH_EVENT_UPDATE_RUN: &str = "updateRun";
             const METH_EVENT_CLOSE: &str = "close";
             const METH_SET_EVENT_DB_MODE: &str = "setEventDbMode";
             const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
@@ -471,6 +474,9 @@ pub(crate) async fn request_handler(
                 META_METHOD_LS,
                 MetaMethod::new_static(
                     METH_EVENT_UPDATE_LATE_ENTRY, Flags::UserIDRequired, AccessLevel::Read, LateEntryParams::RPC_TYPE_STR, "b|i", &[], "",
+                ),
+                MetaMethod::new_static(
+                    METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Write, RunChange::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
                     METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
@@ -530,6 +536,23 @@ pub(crate) async fn request_handler(
                                 let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
                                 check_late_entry_change(&qxsql, &params, &role).await?;
                                 write_late_entry_change(&qxsql, params, user_id, chrono::Utc::now().fixed_offset()).await
+                            })
+                        },
+                        METH_EVENT_UPDATE_RUN => {
+                            let change = match from_rpcvalue::<RunChange>(rq.param().unwrap_or_default()) {
+                                Ok(change) => change,
+                                Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!("{err}")),
+                            };
+                            let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await;
+                            m.resolve(rights, async move || {
+                                let db_mode = State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+                                // A change of a replica would not get to the master DB.
+                                if db_mode != EventDbMode::Master {
+                                    return Err(str_to_rpc_error(&format!("Runs cannot be updated in {db_mode:?} DB mode")));
+                                }
+                                LocalEventSqlApi::new(event_id, app_state, client_cmd_tx).update_run(&change).await
+                                    .map(|()| RpcValue::from(true))
+                                    .map_err(anyhow_to_rpc_error)
                             })
                         },
                         METH_EVENT_CLOSE => m.resolve(escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await, async move || {
