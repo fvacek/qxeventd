@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use qxsql::{RecDeleteParam, RecId, RecUpdateParam};
-use qxsql::sql::{ExecResult, QueryResult, RecChng, RecInsertParam};
+use qxsql::sql::{ExecResult, QueryResult, RecInsertParam};
 use qxsql::sql::Record;
 use shvclient::ClientCommandSender;
 use shvproto::{RpcValue, make_list, to_rpcvalue, from_rpcvalue};
+use crate::runchange::MasterDbSqlApi;
 use crate::state::remote_event_sql_path;
 use crate::{call_rpc_error_to_anyhow, state::EventId};
 
@@ -52,15 +53,7 @@ impl qxsql::QxSqlApi for RemoteEventSqlApi {
     }
 
     async fn update_record(&self, table: &str, id: RecId, record: &Record) -> anyhow::Result<bool> {
-        let param = RecUpdateParam {
-            table: table.to_string(),
-            id,
-            record: record.clone(),
-            issuer: None,
-        };
-        let updated: bool = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "update", Some(to_rpcvalue(&param)?), None, None, None::<fn(f64)>).await
-            .map_err(call_rpc_error_to_anyhow)?;
-        Ok(updated)
+        self.update_record_by_issuer(table, id, record, None).await
     }
 
     async fn delete_record(&self, table: &str, id: RecId) -> anyhow::Result<bool> {
@@ -76,12 +69,16 @@ impl qxsql::QxSqlApi for RemoteEventSqlApi {
 }
 
 #[async_trait]
-impl qxsql::QxSqlApiRecChng for RemoteEventSqlApi {
-    fn filter_recchng(&self, recchng: RecChng) -> Option<RecChng>  {
-        Some(recchng)
-    }
-
-    async fn client_command_sender(&self) -> Option<ClientCommandSender>  {
-            None
+impl MasterDbSqlApi for RemoteEventSqlApi {
+    async fn update_record_by_issuer(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
+        let param = RecUpdateParam {
+            table: table.to_string(),
+            id,
+            record: record.clone(),
+            issuer,
+        };
+        let updated: bool = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "update", Some(to_rpcvalue(&param)?), None, None, None::<fn(f64)>).await
+            .map_err(call_rpc_error_to_anyhow)?;
+        Ok(updated)
     }
 }

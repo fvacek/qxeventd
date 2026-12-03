@@ -1750,7 +1750,47 @@ fn rejected_update_run_changes_nothing() {
 }
 
 #[test]
-fn update_run_only_by_organizer_in_master_mode() {
+fn update_run_in_replica_mode_goes_to_remote_db() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        let orig = read_run(&mut client, event_id, 10).await;
+        let param = r#"{"run_id":10,"run":{"siid":null},"competitor":{"lastname":"Dvorak"},"issuer":"me"}"#;
+
+        // remote DB not available
+        update_run(&mut client, event_id, param, "olga").await.expect_err("remote DB error is reported");
+
+        // competitor ID is taken from the remote DB, it is 1 in the replica
+        client.remote_sql = Some(|method, _| match method {
+            "query" => RpcValue::from_cpon(r#"{"fields":[{"name":"competitorId"}],"rows":[[5]]}"#).unwrap(),
+            _ => true.into(),
+        });
+        client.broker_requests.clear();
+        client.signals.clear();
+        assert_eq!(update_run(&mut client, event_id, param, "olga").await.unwrap(), RpcValue::from(true));
+        let path = format!("test/qx/remotedb/{event_id}/sql");
+        let updates = client.broker_requests.iter()
+            .filter(|rq| rq.shv_path() == Some(path.as_str()) && rq.method() == Some("update"))
+            .map(|rq| rq.param().unwrap().to_cpon())
+            .collect::<Vec<_>>();
+        assert_eq!(updates, [
+            r#"{"id":5,"issuer":"me","record":{"lastname":"Dvorak"},"table":"competitors"}"#,
+            r#"{"id":10,"issuer":"me","record":{"siid":null},"table":"runs"}"#,
+        ]);
+
+        // the replica is changed by recchng of the remote DB only
+        assert_eq!(read_run(&mut client, event_id, 10).await, orig);
+        assert!(take_recchng_signals(&mut client, event_id).is_empty());
+
+        // record not found in the remote DB
+        client.remote_sql = Some(|_, _| false.into());
+        assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":10,"run":{"siid":1}}"#, "olga").await, "does not exist");
+    });
+}
+
+#[test]
+fn update_run_only_by_organizer_in_writable_mode() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_with_runs(&mut client).await;
@@ -1761,9 +1801,7 @@ fn update_run_only_by_organizer_in_master_mode() {
         }
         update_run(&mut client, event_id, param, "bob").await.expect_err("banned user");
         update_run(&mut client, event_id, param, "olga").await.expect("organizer");
-        for mode in ["Replica", "ReadOnly"] {
-            set_db_mode(&mut client, event_id, mode, "fanda").await.unwrap();
-            assert_error_contains(update_run(&mut client, event_id, param, "olga").await, "cannot be updated");
-        }
+        set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
+        assert_error_contains(update_run(&mut client, event_id, param, "olga").await, "cannot be updated");
     });
 }

@@ -1,4 +1,7 @@
-use qxsql::{DbValue, Record};
+use anyhow::{anyhow, bail};
+use async_trait::async_trait;
+use qxsql::sql::record_from_slice;
+use qxsql::{DbValue, QxSqlApi, RecId, Record};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::rpctype::RpcTypeStr;
@@ -17,6 +20,37 @@ pub struct RunChange {
     pub competitor: CompetitorFieldsChange,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+}
+
+/// Access to the master event DB, local or remote.
+#[async_trait]
+pub trait MasterDbSqlApi: QxSqlApi {
+    /// Updates the record, the side holding the DB emits `recchng` with the issuer.
+    async fn update_record_by_issuer(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool>;
+}
+
+/// Changes the run and its competitor in the master event DB, `recchng` is emitted for each record changed by the side holding the DB.
+/// Not atomic, the competitor can stay changed when the run update fails, the call can be repeated then.
+pub async fn update_run(sql_api: &impl MasterDbSqlApi, change: &RunChange) -> anyhow::Result<()> {
+    let run_id = change.run_id;
+    let (run, competitor) = (change.run.to_record(), change.competitor.to_record());
+    if run.is_empty() && competitor.is_empty() {
+        bail!("Nothing to update");
+    }
+    // The competitor goes first, so that nothing is changed when the run has none.
+    if !competitor.is_empty() {
+        let result = sql_api.query("SELECT competitorId FROM runs WHERE id = :id", Some(&record_from_slice(&[("id", run_id.into())]))).await?;
+        let row = result.rows.first().ok_or_else(|| anyhow!("Run {run_id} does not exist"))?;
+        let competitor_id = row.first().and_then(|id| id.to_int())
+            .ok_or_else(|| anyhow!("Run {run_id} has no competitor"))?;
+        if !sql_api.update_record_by_issuer("competitors", competitor_id.into(), &competitor, change.issuer.clone()).await? {
+            bail!("Competitor {competitor_id} does not exist");
+        }
+    }
+    if !run.is_empty() && !sql_api.update_record_by_issuer("runs", run_id.into(), &run, change.issuer.clone()).await? {
+        bail!("Run {run_id} does not exist");
+    }
+    Ok(())
 }
 
 /// Distinguishes null, `Some(None)`, from a missing field, which is left to `#[serde(default)]`.

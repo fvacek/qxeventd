@@ -43,6 +43,8 @@ pub struct TestClient {
     pub remote_db_available: bool,
     /// Whether the mocked broker accepts `.broker/access/mounts:setValue`
     pub broker_mounts_available: bool,
+    /// Mocked `sql` node of the remote event DB, gets method and param
+    pub remote_sql: Option<fn(&str, &RpcValue) -> RpcValue>,
     /// Requests sent by qxeventd to the broker, collected while waiting for responses
     pub broker_requests: Vec<RpcMessage>,
     _client_task: smol::Task<()>,
@@ -58,7 +60,7 @@ impl TestClient {
         });
         let (conn_cmd_tx, conn_cmd_rx) = unbounded();
         conn_evt_tx.unbounded_send(ConnectionEvent::Connected(conn_cmd_tx)).unwrap();
-        Self { conn_evt_tx, conn_cmd_rx, signals: vec![], remote_db_available: true, broker_mounts_available: true, broker_requests: vec![], _client_task: client_task }
+        Self { conn_evt_tx, conn_cmd_rx, signals: vec![], remote_db_available: true, broker_mounts_available: true, remote_sql: None, broker_requests: vec![], _client_task: client_task }
     }
 
     fn send(&self, msg: &RpcMessage) {
@@ -83,6 +85,8 @@ impl TestClient {
             (".broker", "ls") => Ok(vec![RpcValue::from("client")].into()),
             (".broker/currentClient", "subscribe") => Ok(true.into()),
             (path, "ping") if path.ends_with("/.app") && self.remote_db_available => Ok(RpcValue::null()),
+            (path, method) if path.starts_with("test/qx/remotedb/") && path.ends_with("/sql") && let Some(remote_sql) = self.remote_sql =>
+                Ok(remote_sql(method, rq.param().unwrap_or_default())),
             (path, method) => Err(RpcError::new(RpcErrorCode::MethodNotFound, format!("mock broker: {path}:{method}"))),
         }
     }
