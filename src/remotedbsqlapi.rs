@@ -1,10 +1,10 @@
 use async_trait::async_trait;
-use qxsql::{RecDeleteParam, RecId, RecUpdateParam};
+use qxsql::{QxSqlApi, RecDeleteParam, RecId, RecUpdateParam};
 use qxsql::sql::{ExecResult, QueryResult, RecInsertParam};
 use qxsql::sql::Record;
 use shvclient::ClientCommandSender;
 use shvproto::{RpcValue, make_list, to_rpcvalue, from_rpcvalue};
-use crate::runchange::MasterDbSqlApi;
+use crate::runchange::EffectiveMasterDbSqlApi;
 use crate::state::remote_event_sql_path;
 use crate::{call_rpc_error_to_anyhow, state::EventId};
 
@@ -23,7 +23,7 @@ impl RemoteEventSqlApi {
 }
 
 #[async_trait]
-impl qxsql::QxSqlApi for RemoteEventSqlApi {
+impl QxSqlApi for RemoteEventSqlApi {
     async fn query(&self, query: &str, params: Option<&Record>) -> anyhow::Result<QueryResult> {
         let params = to_rpcvalue(&params)?;
         let rpc_value = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "query", Some(make_list![query, params].into()), None, None, None::<fn(f64)>).await
@@ -41,36 +41,18 @@ impl qxsql::QxSqlApi for RemoteEventSqlApi {
     }
 
     // Record operations are forwarded as RPC calls, so the remote side emits the recchng signals.
-    async fn create_record(&self, table: &str, record: &Record) -> anyhow::Result<RecId> {
+    async fn create_record(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<RecId> {
         let param = RecInsertParam {
             table: table.to_string(),
             record: record.clone(),
-            issuer: None,
+            issuer,
         };
         let id: RpcValue = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "create", Some(to_rpcvalue(&param)?), None, None, None::<fn(f64)>).await
             .map_err(call_rpc_error_to_anyhow)?;
         Ok(from_rpcvalue(&id)?)
     }
 
-    async fn update_record(&self, table: &str, id: RecId, record: &Record) -> anyhow::Result<bool> {
-        self.update_record_by_issuer(table, id, record, None).await
-    }
-
-    async fn delete_record(&self, table: &str, id: RecId) -> anyhow::Result<bool> {
-        let param = RecDeleteParam {
-            table: table.to_string(),
-            id,
-            issuer: None,
-        };
-        let deleted: bool = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "delete", Some(to_rpcvalue(&param)?), None, None, None::<fn(f64)>).await
-            .map_err(call_rpc_error_to_anyhow)?;
-        Ok(deleted)
-    }
-}
-
-#[async_trait]
-impl MasterDbSqlApi for RemoteEventSqlApi {
-    async fn update_record_by_issuer(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
+    async fn update_record(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
         let param = RecUpdateParam {
             table: table.to_string(),
             id,
@@ -80,5 +62,23 @@ impl MasterDbSqlApi for RemoteEventSqlApi {
         let updated: bool = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "update", Some(to_rpcvalue(&param)?), None, None, None::<fn(f64)>).await
             .map_err(call_rpc_error_to_anyhow)?;
         Ok(updated)
+    }
+
+    async fn delete_record(&self, table: &str, id: RecId, issuer: Option<String>) -> anyhow::Result<bool> {
+        let param = RecDeleteParam {
+            table: table.to_string(),
+            id,
+            issuer,
+        };
+        let deleted: bool = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "delete", Some(to_rpcvalue(&param)?), None, None, None::<fn(f64)>).await
+            .map_err(call_rpc_error_to_anyhow)?;
+        Ok(deleted)
+    }
+}
+
+#[async_trait]
+impl EffectiveMasterDbSqlApi for RemoteEventSqlApi {
+    async fn update_record(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
+        QxSqlApi::update_record(self, table, id, record, issuer).await
     }
 }

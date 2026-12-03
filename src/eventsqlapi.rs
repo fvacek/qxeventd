@@ -7,7 +7,7 @@ use qxsql::sql::Record;
 use qxsql::{QxSqlApiRecChng, RecId};
 use shvclient::ClientCommandSender;
 use crate::localdbsqlapi::LocalDbSqlApi;
-use crate::runchange::MasterDbSqlApi;
+use crate::runchange::EffectiveMasterDbSqlApi;
 use crate::state::{EventId, OpenEventCtl, SharedAppState, State};
 
 pub struct LocalEventSqlApi {
@@ -79,8 +79,8 @@ impl qxsql::QxSqlApiRecChng for LocalEventSqlApi {
 }
 
 #[async_trait]
-impl MasterDbSqlApi for LocalEventSqlApi {
-    async fn update_record_by_issuer(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
+impl EffectiveMasterDbSqlApi for LocalEventSqlApi {
+    async fn update_record(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
         self.update_record_with_recchng(table, id, record, issuer).await
     }
 }

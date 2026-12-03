@@ -1690,6 +1690,10 @@ async fn update_run(client: &mut TestClient, event_id: i64, param: &str, user: &
     client.call(request(&format!("eventctl/{event_id}"), "updateRun", param, user, AccessLevel::Read)).await
 }
 
+async fn update_competitor(client: &mut TestClient, event_id: i64, param: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
+    client.call(request(&format!("eventctl/{event_id}"), "updateCompetitor", param, user, AccessLevel::Read)).await
+}
+
 /// Like [`open_event_for_late_entries`], with run 10 of competitor 1 and run 11 without a competitor.
 async fn open_event_with_runs(client: &mut TestClient) -> i64 {
     let event_id = open_event_for_late_entries(client).await;
@@ -1710,39 +1714,41 @@ async fn read_run(client: &mut TestClient, event_id: i64, run_id: i64) -> String
 }
 
 #[test]
-fn update_run_changes_run_and_competitor() {
+fn update_run_and_competitor_change_only_their_record() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_with_runs(&mut client).await;
 
-        let param = r#"{"run_id":10,"run":{"siid":null,"finishtimems":100000,"timems":40000,"mispunch":true},"competitor":{"lastname":"Dvorak","registration":null}}"#;
+        let param = r#"{"run_id":10,"run":{"siid":null,"finishtimems":100000,"timems":40000,"mispunch":true}}"#;
         assert_eq!(update_run(&mut client, event_id, param, "olga").await.unwrap(), RpcValue::from(true));
+        assert_eq!(read_run(&mut client, event_id, 10).await, r#"["Novak","ABC1234",null,60000,100000,40000,1,1]"#);
+
+        let param = r#"{"competitor_id":1,"competitor":{"lastname":"Dvorak","registration":null}}"#;
+        assert_eq!(update_competitor(&mut client, event_id, param, "olga").await.unwrap(), RpcValue::from(true));
         assert_eq!(read_run(&mut client, event_id, 10).await, r#"["Dvorak",null,null,60000,100000,40000,1,1]"#);
 
         let recchngs = take_recchng_signals(&mut client, event_id);
         let recchngs = recchngs.iter().map(|r| r.as_map()).map(|r| (r["table"].as_str(), r["id"].as_int(), r["op"].as_str(), r["record"].to_cpon())).collect::<Vec<_>>();
         assert_eq!(recchngs, [
-            ("competitors", 1, "Update", r#"{"lastname":"Dvorak","registration":null}"#.to_string()),
             ("runs", 10, "Update", r#"{"finishtimems":100000,"mispunch":true,"siid":null,"timems":40000}"#.to_string()),
+            ("competitors", 1, "Update", r#"{"lastname":"Dvorak","registration":null}"#.to_string()),
         ]);
-
-        // only the record with a change is updated
-        update_run(&mut client, event_id, r#"{"run_id":11,"run":{"siid":999}}"#, "fanda").await.unwrap();
-        assert_eq!(take_recchng_signals(&mut client, event_id).len(), 1);
     });
 }
 
 #[test]
-fn rejected_update_run_changes_nothing() {
+fn rejected_update_run_and_competitor_change_nothing() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_with_runs(&mut client).await;
         let orig = read_run(&mut client, event_id, 10).await;
 
-        assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":10}"#, "olga").await, "Nothing to update");
+        assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":10,"run":{}}"#, "olga").await, "Nothing to update");
         assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":99,"run":{"siid":1}}"#, "olga").await, "does not exist");
-        assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":11,"run":{"siid":1},"competitor":{"lastname":"X"}}"#, "olga").await, "no competitor");
         assert!(update_run(&mut client, event_id, r#"{"run_id":10,"run":{"stageid":1}}"#, "olga").await.is_err());
+        assert_error_contains(update_competitor(&mut client, event_id, r#"{"competitor_id":1,"competitor":{}}"#, "olga").await, "Nothing to update");
+        assert_error_contains(update_competitor(&mut client, event_id, r#"{"competitor_id":99,"competitor":{"lastname":"X"}}"#, "olga").await, "does not exist");
+        assert!(update_competitor(&mut client, event_id, r#"{"competitor_id":1,"competitor":{"classid":1}}"#, "olga").await.is_err());
 
         assert_eq!(read_run(&mut client, event_id, 10).await, orig);
         assert!(take_recchng_signals(&mut client, event_id).is_empty());
@@ -1750,33 +1756,32 @@ fn rejected_update_run_changes_nothing() {
 }
 
 #[test]
-fn update_run_in_replica_mode_goes_to_remote_db() {
+fn update_run_and_competitor_in_replica_mode_go_to_remote_db() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_with_runs(&mut client).await;
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         let orig = read_run(&mut client, event_id, 10).await;
-        let param = r#"{"run_id":10,"run":{"siid":null},"competitor":{"lastname":"Dvorak"},"issuer":"me"}"#;
+        let run_param = r#"{"run_id":10,"run":{"siid":null},"issuer":"me"}"#;
+        let competitor_param = r#"{"competitor_id":1,"competitor":{"lastname":"Dvorak"},"issuer":"me"}"#;
 
         // remote DB not available
-        update_run(&mut client, event_id, param, "olga").await.expect_err("remote DB error is reported");
+        update_run(&mut client, event_id, run_param, "olga").await.expect_err("remote DB error is reported");
+        update_competitor(&mut client, event_id, competitor_param, "olga").await.expect_err("remote DB error is reported");
 
-        // competitor ID is taken from the remote DB, it is 1 in the replica
-        client.remote_sql = Some(|method, _| match method {
-            "query" => RpcValue::from_cpon(r#"{"fields":[{"name":"competitorId"}],"rows":[[5]]}"#).unwrap(),
-            _ => true.into(),
-        });
+        client.remote_sql = Some(|_, _| true.into());
         client.broker_requests.clear();
         client.signals.clear();
-        assert_eq!(update_run(&mut client, event_id, param, "olga").await.unwrap(), RpcValue::from(true));
+        assert_eq!(update_run(&mut client, event_id, run_param, "olga").await.unwrap(), RpcValue::from(true));
+        assert_eq!(update_competitor(&mut client, event_id, competitor_param, "olga").await.unwrap(), RpcValue::from(true));
         let path = format!("test/qx/remotedb/{event_id}/sql");
-        let updates = client.broker_requests.iter()
-            .filter(|rq| rq.shv_path() == Some(path.as_str()) && rq.method() == Some("update"))
-            .map(|rq| rq.param().unwrap().to_cpon())
+        let requests = client.broker_requests.iter()
+            .filter(|rq| rq.shv_path() == Some(path.as_str()))
+            .map(|rq| (rq.method().unwrap(), rq.param().unwrap().to_cpon()))
             .collect::<Vec<_>>();
-        assert_eq!(updates, [
-            r#"{"id":5,"issuer":"me","record":{"lastname":"Dvorak"},"table":"competitors"}"#,
-            r#"{"id":10,"issuer":"me","record":{"siid":null},"table":"runs"}"#,
+        assert_eq!(requests, [
+            ("update", r#"{"id":10,"issuer":"me","record":{"siid":null},"table":"runs"}"#.to_string()),
+            ("update", r#"{"id":1,"issuer":"me","record":{"lastname":"Dvorak"},"table":"competitors"}"#.to_string()),
         ]);
 
         // the replica is changed by recchng of the remote DB only
@@ -1785,23 +1790,29 @@ fn update_run_in_replica_mode_goes_to_remote_db() {
 
         // record not found in the remote DB
         client.remote_sql = Some(|_, _| false.into());
-        assert_error_contains(update_run(&mut client, event_id, r#"{"run_id":10,"run":{"siid":1}}"#, "olga").await, "does not exist");
+        assert_error_contains(update_run(&mut client, event_id, run_param, "olga").await, "does not exist");
+        assert_error_contains(update_competitor(&mut client, event_id, competitor_param, "olga").await, "does not exist");
     });
 }
 
 #[test]
-fn update_run_only_by_organizer_in_writable_mode() {
+fn update_run_and_competitor_only_by_organizer_in_writable_mode() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_with_runs(&mut client).await;
-        let param = r#"{"run_id":10,"run":{"siid":1}}"#;
+        let run_param = r#"{"run_id":10,"run":{"siid":1}}"#;
+        let competitor_param = r#"{"competitor_id":1,"competitor":{"lastname":"X"}}"#;
 
         for user in ["eve@example.com", "qxanonymous"] {
-            assert_permission_denied(update_run(&mut client, event_id, param, user).await);
+            assert_permission_denied(update_run(&mut client, event_id, run_param, user).await);
+            assert_permission_denied(update_competitor(&mut client, event_id, competitor_param, user).await);
         }
-        update_run(&mut client, event_id, param, "bob").await.expect_err("banned user");
-        update_run(&mut client, event_id, param, "olga").await.expect("organizer");
+        update_run(&mut client, event_id, run_param, "bob").await.expect_err("banned user");
+        update_competitor(&mut client, event_id, competitor_param, "bob").await.expect_err("banned user");
+        update_run(&mut client, event_id, run_param, "olga").await.expect("organizer");
+        update_competitor(&mut client, event_id, competitor_param, "olga").await.expect("organizer");
         set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
-        assert_error_contains(update_run(&mut client, event_id, param, "olga").await, "cannot be updated");
+        assert_error_contains(update_run(&mut client, event_id, run_param, "olga").await, "cannot be updated");
+        assert_error_contains(update_competitor(&mut client, event_id, competitor_param, "olga").await, "cannot be updated");
     });
 }

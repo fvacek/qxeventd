@@ -18,7 +18,7 @@ use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
-use crate::runchange::{RunChange, update_run};
+use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_competitor, update_run};
 use crate::qe::EventConfig;
 use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
@@ -126,7 +126,7 @@ struct ListEventsResult {
 /// | `eventctl`          | `deleteEvent`                                                   | ✓            | ✗              | ✗         | ✗                    | ✗       |
 /// | `eventctl/<id>`     | `status`, `isOpen`, `eventDbMode`                               | ✓            | ✓              | ✓         | ✓                    | ✓       |
 /// | `eventctl/<id>`     | `updateLateEntry`                                               | ✓            | ✓              | ✓         | ✓ ¹                  | ✗       |
-/// | `eventctl/<id>`     | `updateRun` (Master, Replica mode)                              | ✓            | ✓              | ✓         | Write                | Write   |
+/// | `eventctl/<id>`     | `updateRun`, `updateCompetitor` (Master, Replica mode)          | ✓            | ✓              | ✓         | Write                | Write   |
 /// | `eventctl/<id>`     | `close`                                                         | ✓            | ✓              | Service   | Service              | Service |
 /// | `eventctl/<id>`     | `setEventDbMode`                                                | ✓            | ✓              | Service   | Service              | Service |
 /// | `eventctl/<id>/sql` | `query`, `read`                                                 | ✓            | ✓              | ✓         | ✓                    | ✓       |
@@ -292,6 +292,17 @@ fn owner_or_api_token_method_rights(method_name: &str, methods: &'static [MetaMe
 fn permission_denied(msg: &str) -> RpcError {
     warn!("Permission denied: {msg}");
     RpcError::new(RpcErrorCode::PermissionDenied, msg.to_string())
+}
+
+/// SQL API of the opened event's master DB, which is in QuickEvent in Replica mode.
+/// The replica is updated by the `recchng` signals QuickEvent emits then.
+async fn master_db_sql_api(event_id: EventId, app_state: SharedAppState, client_cmd_tx: ClientCommandSender) -> Result<Box<dyn EffectiveMasterDbSqlApi>, RpcError> {
+    app_state.read().await.opened_event_status(event_id).await.map_err(anyhow_to_rpc_error)?;
+    match State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)? {
+        EventDbMode::Master => Ok(Box::new(LocalEventSqlApi::new(event_id, app_state, client_cmd_tx))),
+        EventDbMode::Replica => Ok(Box::new(RemoteEventSqlApi::new(event_id, client_cmd_tx))),
+        db_mode => Err(str_to_rpc_error(&format!("Event data cannot be updated in {db_mode:?} DB mode"))),
+    }
 }
 
 pub(crate) async fn request_handler(
@@ -468,6 +479,7 @@ pub(crate) async fn request_handler(
             const METH_EVENT_STATUS: &str = "status";
             const METH_EVENT_UPDATE_LATE_ENTRY: &str = "updateLateEntry";
             const METH_EVENT_UPDATE_RUN: &str = "updateRun";
+            const METH_EVENT_UPDATE_COMPETITOR: &str = "updateCompetitor";
             const METH_EVENT_CLOSE: &str = "close";
             const METH_SET_EVENT_DB_MODE: &str = "setEventDbMode";
             const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
@@ -478,6 +490,9 @@ pub(crate) async fn request_handler(
                 ),
                 MetaMethod::new_static(
                     METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Write, RunChange::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+                ),
+                MetaMethod::new_static(
+                    METH_EVENT_UPDATE_COMPETITOR, Flags::UserIDRequired, AccessLevel::Write, CompetitorChange::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
                     METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
@@ -546,15 +561,22 @@ pub(crate) async fn request_handler(
                             };
                             let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await;
                             m.resolve(rights, async move || {
-                                app_state.read().await.opened_event_status(event_id).await.map_err(anyhow_to_rpc_error)?;
-                                let db_mode = State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
-                                let res = match db_mode {
-                                    EventDbMode::Master => update_run(&LocalEventSqlApi::new(event_id, app_state, client_cmd_tx), &change).await,
-                                    // The master DB is in QuickEvent, the replica is updated by the recchng signals it emits.
-                                    EventDbMode::Replica => update_run(&RemoteEventSqlApi::new(event_id, client_cmd_tx), &change).await,
-                                    _ => return Err(str_to_rpc_error(&format!("Runs cannot be updated in {db_mode:?} DB mode"))),
-                                };
-                                res.map(|()| RpcValue::from(true))
+                                let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
+                                update_run(sql_api.as_ref(), change).await
+                                    .map(|()| RpcValue::from(true))
+                                    .map_err(anyhow_to_rpc_error)
+                            })
+                        },
+                        METH_EVENT_UPDATE_COMPETITOR => {
+                            let change = match from_rpcvalue::<CompetitorChange>(rq.param().unwrap_or_default()) {
+                                Ok(change) => change,
+                                Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!("{err}")),
+                            };
+                            let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await;
+                            m.resolve(rights, async move || {
+                                let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
+                                update_competitor(sql_api.as_ref(), change).await
+                                    .map(|()| RpcValue::from(true))
                                     .map_err(anyhow_to_rpc_error)
                             })
                         },
