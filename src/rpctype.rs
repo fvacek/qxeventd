@@ -26,6 +26,12 @@ impl_rpc_type!("x": Vec<u8>);
 impl_rpc_type!("t": shvproto::DateTime, chrono::DateTime<chrono::FixedOffset>);
 impl_rpc_type!("?": shvproto::RpcValue);
 
+/// Distinguishes null, `Some(None)`, from a missing field, which is left to `#[serde(default)]`.
+/// Used by `#[derive(RecordChange)]` for the nullable columns.
+pub(crate) fn deserialize_present<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<T>>, D::Error> {
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 pub(crate) mod chrono_datetime {
     use chrono::{DateTime, FixedOffset};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -285,6 +291,14 @@ mod tests {
             name: String,
         }
 
+        #[allow(dead_code)]
+        #[derive(RecordChange)]
+        #[record_change(rpc_type_str)]
+        struct Nullable {
+            name: String,
+            note: Option<String>,
+        }
+
         fn date() -> chrono::DateTime<chrono::FixedOffset> {
             chrono::DateTime::parse_from_rfc3339("2026-10-31T10:00:00.123+01:00").unwrap()
         }
@@ -306,7 +320,7 @@ mod tests {
                 ratio: Some(1.5),
                 flag: Some(true),
                 data: Some(vec![1, 2, 3]),
-                note: Some("bar".into()),
+                note: Some(Some("bar".into())),
                 item_kind: Some("baz".into()),
                 created: Some(date()),
             };
@@ -359,6 +373,18 @@ mod tests {
                 ItemChange::RPC_TYPE_STR,
                 "{s|n:name,i|n:count,f|n:ratio,b|n:flag,x|n:data,s|n:note,s|n:item_kind,t|n:created}"
             );
+        }
+
+        #[test]
+        fn nullable() {
+            let parse = |cpon: &str| shvproto::from_rpcvalue::<NullableChange>(&shvproto::RpcValue::from_cpon(cpon).unwrap());
+            assert_eq!(parse("{}").unwrap().to_record(), Record::new());
+            assert_eq!(parse(r#"{"note":"foo"}"#).unwrap().to_record(), record(&[("note", DbValue::String("foo".into()))]));
+            let change = parse(r#"{"name":null,"note":null}"#).unwrap();
+            // a field which is not nullable is left unchanged by null
+            assert_eq!(change.to_record(), record(&[("note", DbValue::Null)]));
+            assert_eq!(shvproto::to_rpcvalue(&change).unwrap().to_cpon(), r#"{"note":null}"#);
+            assert_eq!(NullableChange::RPC_TYPE_STR, "{s|n:name,s|n:note}");
         }
 
         #[test]

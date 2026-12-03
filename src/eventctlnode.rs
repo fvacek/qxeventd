@@ -870,7 +870,7 @@ async fn write_late_entry_change(qxsql: &LocalEventSqlApi, params: LateEntryPara
             return Ok(RpcValue::from(ok))
         }
         let qxchange = QxChangeRecordChange {
-            data: params.late_entry.map(Data::LateEntry),
+            data: Some(params.late_entry.map(Data::LateEntry)),
             ..Default::default()
         };
         let ok = qxsql.update_record_with_recchng("qxchanges", qxchange_id.into(), &qxchange.to_record(), None).await.map_err(anyhow_to_rpc_error)?;

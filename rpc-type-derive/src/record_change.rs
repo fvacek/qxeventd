@@ -2,9 +2,11 @@
 //!
 //! `to_record()` for `<Name>` itself is not generated, derive `qxsql::ToRecord` for it.
 //!
-//! Every field of the original struct becomes `Option<T>` in the change struct (fields which
-//! are `Option<T>` already are kept as they are), and `to_record()` builds a `qxsql::Record`
-//! from the fields which are set, keyed by the original field name, i.e. the DB column.
+//! Every field of the original struct becomes `Option<T>` in the change struct, `None` is
+//! a missing field, which is left unchanged. Fields which are `Option<T>` already are nullable
+//! columns, they become `Option<Option<T>>`, where `Some(None)`, sent as null, sets the column
+//! to NULL. `to_record()` builds a `qxsql::Record` from the fields which are set, keyed by the
+//! original field name, i.e. the DB column.
 //! Values are converted with `qxsql::DbValue::from`, so every field type has to implement
 //! `From<T> for DbValue`.
 //!
@@ -36,7 +38,7 @@
 //! - `#[record_change(rename = "field")]` — name of the change struct field, the record key
 //!   is still the original field name
 //! - `#[record_change(with = "path")]` — `#[serde(with = "path")]` for the change struct field,
-//!   it has to (de)serialize the `Option<T>`
+//!   it has to (de)serialize the `Option<T>`, or `Option<Option<T>>` for a nullable one
 //!
 //! Change struct fields are `#[serde(default, skip_serializing_if = "Option::is_none")]`,
 //! serde attributes of the original struct are not copied.
@@ -166,10 +168,15 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         let field_vis = &field.vis;
         let ty = &field.ty;
         let key = orig_ident.to_string();
-        let ty = if is_option(ty) { quote! { #ty } } else { quote! { Option<#ty> } };
+        let nullable = is_option(ty);
         let docs = field.attrs.iter().filter(|a| a.path().is_ident("doc"));
         let serde = if has_serde {
-            let with = attrs.with.map(|with| quote! { , with = #with });
+            let with = match attrs.with {
+                Some(with) => quote! { , with = #with },
+                // serde reads null as the outer `None` by default
+                None if nullable => quote! { , deserialize_with = "crate::rpctype::deserialize_present" },
+                None => quote! {},
+            };
             quote! { #[serde(default, skip_serializing_if = "Option::is_none" #with)] }
         } else if let Some(with) = attrs.with {
             return Err(syn::Error::new_spanned(with, "`with` requires a Serialize or Deserialize derive"));
@@ -179,12 +186,17 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         change_fields.push(quote! {
             #(#docs)*
             #serde
-            #field_vis #ident: #ty
+            #field_vis #ident: Option<#ty>
         });
 
+        let value = if nullable {
+            quote! { v.clone().map_or(::qxsql::DbValue::Null, ::qxsql::DbValue::from) }
+        } else {
+            quote! { ::qxsql::DbValue::from(v.clone()) }
+        };
         inserts.push(quote! {
             if let Some(v) = &self.#ident {
-                record.insert(#key.to_string(), ::qxsql::DbValue::from(v.clone()));
+                record.insert(#key.to_string(), #value);
             }
         });
     }
