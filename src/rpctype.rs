@@ -25,6 +25,7 @@ impl_rpc_type!("x": Vec<u8>);
 // `#[serde(with = "chrono_datetime")]` or `chrono_datetime_opt` to be SHV DateTime
 impl_rpc_type!("t": shvproto::DateTime, chrono::DateTime<chrono::FixedOffset>);
 impl_rpc_type!("?": shvproto::RpcValue);
+impl_rpc_type!("s[Insert,Update,Delete]": qxsql::RecOp);
 
 /// Distinguishes null, `Some(None)`, from a missing field, which is left to `#[serde(default)]`.
 /// Used by `#[derive(RecordChange)]` for the nullable columns.

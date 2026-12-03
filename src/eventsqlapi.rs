@@ -80,7 +80,15 @@ impl qxsql::QxSqlApiRecChng for LocalEventSqlApi {
 
 #[async_trait]
 impl EffectiveMasterDbSqlApi for LocalEventSqlApi {
+    async fn create_record(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<RecId> {
+        self.create_record_with_recchng(table, record, issuer).await
+    }
+
     async fn update_record(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
         self.update_record_with_recchng(table, id, record, issuer).await
+    }
+
+    async fn delete_record(&self, table: &str, id: RecId, issuer: Option<String>) -> anyhow::Result<bool> {
+        self.delete_record_with_recchng(table, id, issuer).await
     }
 }

@@ -78,7 +78,15 @@ impl QxSqlApi for RemoteEventSqlApi {
 
 #[async_trait]
 impl EffectiveMasterDbSqlApi for RemoteEventSqlApi {
+    async fn create_record(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<RecId> {
+        QxSqlApi::create_record(self, table, record, issuer).await
+    }
+
     async fn update_record(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool> {
         QxSqlApi::update_record(self, table, id, record, issuer).await
+    }
+
+    async fn delete_record(&self, table: &str, id: RecId, issuer: Option<String>) -> anyhow::Result<bool> {
+        QxSqlApi::delete_record(self, table, id, issuer).await
     }
 }

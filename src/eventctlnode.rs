@@ -489,10 +489,10 @@ pub(crate) async fn request_handler(
                     METH_EVENT_UPDATE_LATE_ENTRY, Flags::UserIDRequired, AccessLevel::Read, LateEntryParams::RPC_TYPE_STR, "b|i", &[], "",
                 ),
                 MetaMethod::new_static(
-                    METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Write, RunChange::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+                    METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Write, RunChange::RPC_TYPE_STR, "b|i", &[], "",
                 ),
                 MetaMethod::new_static(
-                    METH_EVENT_UPDATE_COMPETITOR, Flags::UserIDRequired, AccessLevel::Write, CompetitorChange::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+                    METH_EVENT_UPDATE_COMPETITOR, Flags::UserIDRequired, AccessLevel::Write, CompetitorChange::RPC_TYPE_STR, "b|i", &[], "",
                 ),
                 MetaMethod::new_static(
                     METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
@@ -563,7 +563,6 @@ pub(crate) async fn request_handler(
                             m.resolve(rights, async move || {
                                 let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
                                 update_run(sql_api.as_ref(), change).await
-                                    .map(|()| RpcValue::from(true))
                                     .map_err(anyhow_to_rpc_error)
                             })
                         },
@@ -576,7 +575,6 @@ pub(crate) async fn request_handler(
                             m.resolve(rights, async move || {
                                 let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
                                 update_competitor(sql_api.as_ref(), change).await
-                                    .map(|()| RpcValue::from(true))
                                     .map_err(anyhow_to_rpc_error)
                             })
                         },

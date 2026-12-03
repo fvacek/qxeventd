@@ -1,28 +1,36 @@
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use async_trait::async_trait;
-use qxsql::{RecId, Record};
+use qxsql::{RecId, RecOp, Record};
 use serde::{Deserialize, Serialize};
+use shvproto::RpcValue;
 
 use crate::rpctype::{RecordChange, RpcTypeStr};
+use crate::rpcvalueext::RpcValueExt;
 
 /// Change of a run, param of `updateRun`.
 ///
-/// Only the fields present are changed, a nullable one is cleared by null.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, RpcTypeStr)]
+/// `Insert` generates the ID when it is missing, `Update` and `Delete` require it.
+/// `Insert` and `Update` set only the fields present, a nullable one is cleared by null.
+#[derive(Debug, PartialEq, Serialize, Deserialize, RpcTypeStr)]
 pub struct RunChange {
-    pub run_id: i64,
-    pub run: RunsRecordChange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunsRecordChange>,
+    pub op: RecOp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
 }
 
-/// Columns of `runs` which can be changed, the times are in msec, start and finish since the stage start.
+/// Columns of `runs` which can be set, the times are in msec, start and finish since the stage start.
 /// `timems` is not computed from them, the caller has to set it too.
 #[allow(dead_code)] // only the generated change struct is used
 #[derive(RecordChange)]
 #[record_change(derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize))]
 #[record_change(rpc_type_str)]
 pub struct RunsRecord {
+    pub competitorid: Option<i64>,
+    pub stageid: i64,
     pub siid: Option<i64>,
     pub starttimems: Option<i64>,
     pub finishtimems: Option<i64>,
@@ -38,58 +46,86 @@ pub struct RunsRecord {
 
 /// Change of a competitor, param of `updateCompetitor`, it shows in all the stages.
 ///
-/// Only the fields present are changed, a nullable one is cleared by null.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, RpcTypeStr)]
+/// `Insert` generates the ID when it is missing, `Update` and `Delete` require it.
+/// `Insert` and `Update` set only the fields present, a nullable one is cleared by null.
+#[derive(Debug, PartialEq, Serialize, Deserialize, RpcTypeStr)]
 pub struct CompetitorChange {
-    pub competitor_id: i64,
-    pub competitor: CompetitorsRecordChange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub competitor_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub competitor: Option<CompetitorsRecordChange>,
+    pub op: RecOp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
 }
 
-/// Columns of `competitors` which can be changed.
+/// Columns of `competitors` which can be set.
 #[allow(dead_code)] // only the generated change struct is used
 #[derive(RecordChange)]
 #[record_change(derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize))]
 #[record_change(rpc_type_str)]
 pub struct CompetitorsRecord {
+    pub classid: Option<i64>,
     pub firstname: Option<String>,
     pub lastname: Option<String>,
     pub registration: Option<String>,
 }
 
-/// Access to the master event DB, local or remote.
+/// Access to the master event DB, local or remote, the side holding the DB emits `recchng` with the issuer.
 #[async_trait]
 pub trait EffectiveMasterDbSqlApi: Send + Sync {
-    /// Updates the record, the side holding the DB emits `recchng` with the issuer.
+    async fn create_record(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<RecId>;
     async fn update_record(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool>;
+    async fn delete_record(&self, table: &str, id: RecId, issuer: Option<String>) -> anyhow::Result<bool>;
 }
 
-/// Changes the run in the master event DB.
-pub async fn update_run(sql_api: &dyn EffectiveMasterDbSqlApi, change: RunChange) -> anyhow::Result<()> {
-    update_existing_record(sql_api, "runs", change.run_id, &change.run.to_record(), change.issuer).await
+/// Changes the run in the master event DB, see [`change_record`].
+pub async fn update_run(sql_api: &dyn EffectiveMasterDbSqlApi, change: RunChange) -> anyhow::Result<RpcValue> {
+    let record = change.run.map(|run| run.to_record()).unwrap_or_default();
+    change_record(sql_api, "runs", change.op, change.run_id, record, change.issuer).await
 }
 
-/// Changes the competitor in the master event DB.
-pub async fn update_competitor(sql_api: &dyn EffectiveMasterDbSqlApi, change: CompetitorChange) -> anyhow::Result<()> {
-    update_existing_record(sql_api, "competitors", change.competitor_id, &change.competitor.to_record(), change.issuer).await
+/// Changes the competitor in the master event DB, see [`change_record`].
+pub async fn update_competitor(sql_api: &dyn EffectiveMasterDbSqlApi, change: CompetitorChange) -> anyhow::Result<RpcValue> {
+    let record = change.competitor.map(|competitor| competitor.to_record()).unwrap_or_default();
+    change_record(sql_api, "competitors", change.op, change.competitor_id, record, change.issuer).await
 }
 
-async fn update_existing_record(sql_api: &dyn EffectiveMasterDbSqlApi, table: &str, id: i64, record: &Record, issuer: Option<String>) -> anyhow::Result<()> {
-    if record.is_empty() {
-        bail!("Nothing to update");
-    }
-    if !sql_api.update_record(table, id.into(), record, issuer).await? {
+/// Returns ID of the inserted record, true for the other operations.
+async fn change_record(sql_api: &dyn EffectiveMasterDbSqlApi, table: &str, op: RecOp, id: Option<i64>, mut record: Record, issuer: Option<String>) -> anyhow::Result<RpcValue> {
+    let existing_id = || id.ok_or_else(|| anyhow!("{op:?} in {table} requires the record ID"));
+    let (id, found) = match op {
+        RecOp::Insert => {
+            if record.is_empty() {
+                bail!("Nothing to insert");
+            }
+            if let Some(id) = id {
+                record.insert("id".to_string(), id.into());
+            }
+            return Ok(sql_api.create_record(table, &record, issuer).await?.to_rpcvalue());
+        }
+        RecOp::Update => {
+            let id = existing_id()?;
+            if record.is_empty() {
+                bail!("Nothing to update");
+            }
+            (id, sql_api.update_record(table, id.into(), &record, issuer).await?)
+        }
+        RecOp::Delete => {
+            let id = existing_id()?;
+            (id, sql_api.delete_record(table, id.into(), issuer).await?)
+        }
+    };
+    if !found {
         bail!("Record {id} does not exist in {table}");
     }
-    Ok(())
+    Ok(true.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use qxsql::{DbValue, sql::record_from_slice};
-    use shvproto::RpcValue;
 
     fn parse<T: serde::de::DeserializeOwned>(cpon: &str) -> Result<T, String> {
         shvproto::from_rpcvalue(&RpcValue::from_cpon(cpon).unwrap()).map_err(|err| err.to_string())
@@ -97,39 +133,40 @@ mod tests {
 
     #[test]
     fn null_clears_and_missing_keeps() {
-        let change: RunChange = parse(r#"{"run_id":1,"run":{"siid":null,"timems":5,"mispunch":false}}"#).unwrap();
-        assert_eq!(change.run.to_record(), record_from_slice(&[("siid", DbValue::Null), ("timems", 5.into()), ("mispunch", false.into())]));
+        let change: RunChange = parse(r#"{"run_id":1,"run":{"siid":null,"timems":5,"mispunch":false},"op":"Update"}"#).unwrap();
+        assert_eq!(change.run.as_ref().unwrap().to_record(), record_from_slice(&[("siid", DbValue::Null), ("timems", 5.into()), ("mispunch", false.into())]));
         let value = shvproto::to_rpcvalue(&change).unwrap();
         assert_eq!(shvproto::from_rpcvalue::<RunChange>(&value).unwrap(), change);
 
-        let change: CompetitorChange = parse(r#"{"competitor_id":1,"competitor":{"lastname":"Novak","registration":null}}"#).unwrap();
-        assert_eq!(change.competitor.to_record(), record_from_slice(&[("lastname", "Novak".into()), ("registration", DbValue::Null)]));
+        let change: CompetitorChange = parse(r#"{"competitor_id":1,"competitor":{"lastname":"Novak","registration":null},"op":"Update"}"#).unwrap();
+        assert_eq!(change.competitor.as_ref().unwrap().to_record(), record_from_slice(&[("lastname", "Novak".into()), ("registration", DbValue::Null)]));
         let value = shvproto::to_rpcvalue(&change).unwrap();
         assert_eq!(shvproto::from_rpcvalue::<CompetitorChange>(&value).unwrap(), change);
 
-        assert!(parse::<RunChange>(r#"{"run_id":1,"run":{}}"#).unwrap().run.to_record().is_empty());
+        assert!(parse::<RunChange>(r#"{"run_id":1,"run":{},"op":"Update"}"#).unwrap().run.unwrap().to_record().is_empty());
     }
 
     #[test]
     fn ignores_unknown_fields() {
-        let change: RunChange = parse(r#"{"run_id":1,"run":{"siid":2,"stageid":2},"foo":1}"#).unwrap();
-        assert_eq!(change.run.to_record(), record_from_slice(&[("siid", 2.into())]));
-        assert!(parse::<CompetitorChange>(r#"{"competitor_id":1,"competitor":{"classid":2}}"#).unwrap().competitor.to_record().is_empty());
+        let change: RunChange = parse(r#"{"run_id":1,"run":{"siid":2,"relayid":2},"op":"Update","foo":1}"#).unwrap();
+        assert_eq!(change.run.unwrap().to_record(), record_from_slice(&[("siid", 2.into())]));
+        assert!(parse::<CompetitorChange>(r#"{"competitor_id":1,"competitor":{"importid":2},"op":"Update"}"#).unwrap().competitor.unwrap().to_record().is_empty());
     }
 
     #[test]
-    fn rejects_missing_fields() {
-        assert!(parse::<RunChange>(r#"{"run":{"siid":2}}"#).is_err());
-        assert!(parse::<RunChange>(r#"{"run_id":1}"#).is_err());
-        assert!(parse::<CompetitorChange>(r#"{"competitor":{"lastname":"Novak"}}"#).is_err());
+    fn only_op_is_required() {
+        assert_eq!(parse::<RunChange>(r#"{"run_id":1,"op":"Delete"}"#).unwrap(), RunChange { run_id: Some(1), run: None, op: RecOp::Delete, issuer: None });
+        assert!(parse::<CompetitorChange>(r#"{"competitor":{"lastname":"Novak"},"op":"Insert"}"#).unwrap().competitor_id.is_none());
+        assert!(parse::<RunChange>(r#"{"run_id":1,"run":{"siid":2}}"#).is_err());
+        assert!(parse::<CompetitorChange>(r#"{"competitor_id":1,"op":"Read"}"#).is_err());
     }
 
     #[test]
     fn rpc_type() {
         assert_eq!(RunChange::RPC_TYPE_STR, concat!(
-            "{i:run_id,{i|n:siid,i|n:starttimems,i|n:finishtimems,i|n:timems,",
-            "b|n:disqualifiedbyorganizer,b|n:mispunch,b|n:badcheck,b|n:notstart,b|n:notfinish,b|n:overtime,b|n:notcompeting}:run,s|n:issuer}",
+            "{i|n:run_id,{i|n:competitorid,i|n:stageid,i|n:siid,i|n:starttimems,i|n:finishtimems,i|n:timems,",
+            "b|n:disqualifiedbyorganizer,b|n:mispunch,b|n:badcheck,b|n:notstart,b|n:notfinish,b|n:overtime,b|n:notcompeting}|n:run,s[Insert,Update,Delete]:op,s|n:issuer}",
         ));
-        assert_eq!(CompetitorChange::RPC_TYPE_STR, "{i:competitor_id,{s|n:firstname,s|n:lastname,s|n:registration}:competitor,s|n:issuer}");
+        assert_eq!(CompetitorChange::RPC_TYPE_STR, "{i|n:competitor_id,{i|n:classid,s|n:firstname,s|n:lastname,s|n:registration}|n:competitor,s[Insert,Update,Delete]:op,s|n:issuer}");
     }
 }
