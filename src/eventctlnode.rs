@@ -18,7 +18,7 @@ use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChange};
 use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
-use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_competitor, update_run};
+use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
 use crate::qe::EventConfig;
 use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
@@ -479,6 +479,7 @@ pub(crate) async fn request_handler(
             const METH_EVENT_STATUS: &str = "status";
             const METH_EVENT_UPDATE_LATE_ENTRY: &str = "updateLateEntry";
             const METH_EVENT_UPDATE_RUN: &str = "updateRun";
+            const METH_EVENT_TRANSACTION_BATCH: &str = "transactionBatch";
             const METH_EVENT_UPDATE_COMPETITOR: &str = "updateCompetitor";
             const METH_EVENT_CLOSE: &str = "close";
             const METH_SET_EVENT_DB_MODE: &str = "setEventDbMode";
@@ -493,6 +494,10 @@ pub(crate) async fn request_handler(
                 ),
                 MetaMethod::new_static(
                     METH_EVENT_UPDATE_COMPETITOR, Flags::UserIDRequired, AccessLevel::Write, CompetitorChange::RPC_TYPE_STR, "b|i", &[], "",
+                ),
+                MetaMethod::new_static(
+                    // like updateRun and updateCompetitor, but all the changes are done in a single transaction
+                    METH_EVENT_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Write, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
                 ),
                 MetaMethod::new_static(
                     METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
@@ -576,6 +581,20 @@ pub(crate) async fn request_handler(
                                 let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
                                 update_competitor(sql_api.as_ref(), change).await
                                     .map_err(anyhow_to_rpc_error)
+                            })
+                        },
+                        METH_EVENT_TRANSACTION_BATCH => {
+                            let param = match TransactionBatchParam::try_from(rq.param().unwrap_or_default()) {
+                                Ok(param) => param,
+                                Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!(err)),
+                            };
+                            let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await;
+                            m.resolve(rights, async move || {
+                                let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
+                                update_batch(sql_api.as_ref(), param).await
+                                    .map(|ids| ids.to_rpcvalue())
+                                    // alternate format prints the failed command including the cause
+                                    .map_err(|err| str_to_rpc_error(&format!("{err:#}")))
                             })
                         },
                         METH_EVENT_CLOSE => m.resolve(escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await, async move || {

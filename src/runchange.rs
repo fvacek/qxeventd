@@ -1,6 +1,6 @@
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
-use qxsql::{RecId, RecOp, Record};
+use qxsql::{RecId, RecOp, RecSqlCommand, Record, TransactionBatchParam};
 use serde::{Deserialize, Serialize};
 use shvproto::RpcValue;
 
@@ -80,6 +80,7 @@ pub trait EffectiveMasterDbSqlApi: Send + Sync {
     async fn create_record(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<RecId>;
     async fn update_record(&self, table: &str, id: RecId, record: &Record, issuer: Option<String>) -> anyhow::Result<bool>;
     async fn delete_record(&self, table: &str, id: RecId, issuer: Option<String>) -> anyhow::Result<bool>;
+    async fn transaction_batch(&self, commands: &[RecSqlCommand], issuer: Option<String>) -> anyhow::Result<Vec<RecId>>;
 }
 
 /// Changes the run in the master event DB, see [`change_record`].
@@ -125,6 +126,55 @@ async fn change_record(sql_api: &dyn EffectiveMasterDbSqlApi, table: &str, op: R
     Ok(true.into())
 }
 
+/// Executes the commands in the master event DB in a single transaction, returns the record ID for each of them.
+/// Only what [`update_run`] and [`update_competitor`] can change is allowed.
+pub async fn update_batch(sql_api: &dyn EffectiveMasterDbSqlApi, param: TransactionBatchParam) -> anyhow::Result<Vec<RecId>> {
+    for (ix, command) in param.commands.iter().enumerate() {
+        check_batch_command(command).with_context(|| format!("Batch command {ix}"))?;
+    }
+    sql_api.transaction_batch(&param.commands, param.issuer).await
+}
+
+fn check_batch_command(command: &RecSqlCommand) -> anyhow::Result<()> {
+    let table = command.table();
+    match command {
+        RecSqlCommand::Create { record, .. } => {
+            let mut record = record.clone();
+            if record.remove("id").is_some_and(|id| id.to_int().is_none()) {
+                bail!("ID of {table} record must be an integer");
+            }
+            check_columns(table, &record)
+        }
+        RecSqlCommand::Update { id, record, expected, .. } => {
+            check_int_id(table, id)?;
+            check_columns(table, record)?;
+            expected.as_ref().map_or(Ok(()), |expected| check_columns(table, expected))
+        }
+        RecSqlCommand::Delete { id, .. } => {
+            check_int_id(table, id)?;
+            check_columns(table, &Record::new())
+        }
+    }
+}
+
+fn check_int_id(table: &str, id: &RecId) -> anyhow::Result<()> {
+    id.as_int().map(|_| ()).ok_or_else(|| anyhow!("ID of {table} record must be an integer"))
+}
+
+/// The table and column names get to the SQL text, so they must be the known ones.
+fn check_columns(table: &str, record: &Record) -> anyhow::Result<()> {
+    let value = shvproto::to_rpcvalue(record)?;
+    let known = match table {
+        "runs" => shvproto::from_rpcvalue::<RunsRecordChange>(&value)?.to_record(),
+        "competitors" => shvproto::from_rpcvalue::<CompetitorsRecordChange>(&value)?.to_record(),
+        _ => bail!("Table {table} cannot be changed"),
+    };
+    match record.keys().find(|key| !known.contains_key(*key)) {
+        Some(key) => bail!("Column {key} of {table} cannot be changed"),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +212,32 @@ mod tests {
         assert!(parse::<CompetitorChange>(r#"{"competitor":{"lastname":"Novak"},"op":"Insert"}"#).unwrap().competitor_id.is_none());
         assert!(parse::<RunChange>(r#"{"run_id":1,"run":{"siid":2}}"#).is_err());
         assert!(parse::<CompetitorChange>(r#"{"competitor_id":1,"op":"Read"}"#).is_err());
+    }
+
+    #[test]
+    fn batch_is_limited_to_known_columns() {
+        let check = |cpon: &str| check_batch_command(&parse::<RecSqlCommand>(cpon).unwrap()).map_err(|err| err.to_string());
+        for allowed in [
+            r#"{"Update":{"table":"runs","id":1,"record":{"starttimems":null},"expected":{"starttimems":5,"siid":null}}}"#,
+            r#"{"Create":{"table":"competitors","record":{"id":5,"lastname":"Novak"}}}"#,
+            r#"{"Delete":{"table":"runs","id":1}}"#,
+        ] {
+            check(allowed).unwrap();
+        }
+        for (denied, error) in [
+            (r#"{"Update":{"table":"config","id":"event.name","record":{"cvalue":"x"}}}"#, "must be an integer"),
+            (r#"{"Update":{"table":"classes","id":1,"record":{"name":"x"}}}"#, "Table classes cannot be changed"),
+            (r#"{"Delete":{"table":"classes","id":1}}"#, "Table classes cannot be changed"),
+            (r#"{"Delete":{"table":"runs WHERE 1=1; --","id":1}}"#, "cannot be changed"),
+            (r#"{"Update":{"table":"runs","id":1,"record":{"relayid":1}}}"#, "Column relayid of runs cannot be changed"),
+            (r#"{"Update":{"table":"runs","id":1,"record":{"siid = 1 --":1}}}"#, "cannot be changed"),
+            (r#"{"Update":{"table":"runs","id":1,"record":{"siid":1},"expected":{"1=1 OR siid":1}}}"#, "cannot be changed"),
+            (r#"{"Create":{"table":"runs","record":{"id":"x"}}}"#, "must be an integer"),
+        ] {
+            let err = check(denied).unwrap_err();
+            assert!(err.contains(error), "{denied}: {err}");
+        }
+        check(r#"{"Update":{"table":"runs","id":1,"record":{"siid":"x"}}}"#).expect_err("wrong type");
     }
 
     #[test]

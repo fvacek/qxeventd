@@ -99,4 +99,8 @@ impl EffectiveMasterDbSqlApi for RemoteEventSqlApi {
     async fn delete_record(&self, table: &str, id: RecId, issuer: Option<String>) -> anyhow::Result<bool> {
         QxSqlApi::delete_record(self, table, id, issuer).await
     }
+
+    async fn transaction_batch(&self, commands: &[RecSqlCommand], issuer: Option<String>) -> anyhow::Result<Vec<RecId>> {
+        QxSqlApi::transaction_batch(self, commands, issuer).await
+    }
 }

@@ -172,7 +172,7 @@ mod tests {
     use qxsql::{QxSqlApi, sql::record_from_slice};
 
     fn update(id: i64, start: DbValue) -> RecSqlCommand {
-        RecSqlCommand::Update { table: "runs".into(), id: id.into(), record: record_from_slice(&[("starttimems", start)]) }
+        RecSqlCommand::Update { table: "runs".into(), id: id.into(), record: record_from_slice(&[("starttimems", start)]), expected: None }
     }
 
     async fn starts(sql_api: &LocalDbSqlApi) -> Vec<Vec<DbValue>> {
@@ -191,6 +191,19 @@ mod tests {
             let ids = sql_api.transaction_batch(&[update(1, 20.into()), update(2, 10.into())], None).await.unwrap();
             assert_eq!(ids, vec![1.into(), 2.into()]);
             let swapped = vec![vec![1.into(), 20.into()], vec![2.into(), 10.into()]];
+            assert_eq!(starts(&sql_api).await, swapped);
+
+            let expecting = |expected: DbValue| RecSqlCommand::Update {
+                table: "runs".into(),
+                id: 2.into(),
+                record: record_from_slice(&[("starttimems", 10.into())]),
+                expected: Some(record_from_slice(&[("starttimems", expected)])),
+            };
+            sql_api.transaction_batch(&[expecting(10.into())], None).await.unwrap();
+            for unexpected in [DbValue::Null, 11.into()] {
+                let err = sql_api.transaction_batch(&[update(1, 99.into()), expecting(unexpected)], None).await.unwrap_err();
+                assert!(format!("{err:#}").contains("changed in the meantime"), "{err:#}");
+            }
             assert_eq!(starts(&sql_api).await, swapped);
 
             let delete = RecSqlCommand::Delete { table: "runs".into(), id: 2.into() };

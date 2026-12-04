@@ -1902,6 +1902,71 @@ fn update_run_and_competitor_in_replica_mode_go_to_remote_db() {
     });
 }
 
+/// Params of `transactionBatch` swapping start times of the runs 10 and 11
+const SWAP_STARTS: &str = concat!(
+    r#"{"commands":[{"Update":{"expected":{"starttimems":60000},"id":10,"record":{"starttimems":0},"table":"runs"}},"#,
+    r#"{"Update":{"expected":{"starttimems":0},"id":11,"record":{"starttimems":60000},"table":"runs"}}],"issuer":"me"}"#,
+);
+
+async fn transaction_batch(client: &mut TestClient, event_id: i64, param: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
+    client.call(request(&format!("eventctl/{event_id}"), "transactionBatch", param, user, AccessLevel::Read)).await
+}
+
+#[test]
+fn transaction_batch_swaps_starts_in_master_mode() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+
+        assert_permission_denied(transaction_batch(&mut client, event_id, SWAP_STARTS, "eve@example.com").await);
+        assert_eq!(transaction_batch(&mut client, event_id, SWAP_STARTS, "olga").await.unwrap().to_cpon(), "[10,11]");
+        let swapped = [r#"["Novak","ABC1234",777,0,null,null,0,0]"#, r#"[null,null,888,60000,null,null,0,0]"#];
+        let runs = [read_run(&mut client, event_id, 10).await, read_run(&mut client, event_id, 11).await];
+        assert_eq!(runs, swapped);
+        assert_eq!(take_recchng_signals(&mut client, event_id).len(), 2);
+
+        // the start times are not the expected ones anymore
+        assert_error_contains(transaction_batch(&mut client, event_id, SWAP_STARTS, "olga").await, "changed in the meantime");
+        let param = r#"{"commands":[{"Delete":{"table":"runs","id":10}},{"Delete":{"table":"classes","id":1}}]}"#;
+        assert_error_contains(transaction_batch(&mut client, event_id, param, "olga").await, "Batch command 1: Table classes cannot be changed");
+        let runs = [read_run(&mut client, event_id, 10).await, read_run(&mut client, event_id, 11).await];
+        assert_eq!(runs, swapped);
+        assert!(take_recchng_signals(&mut client, event_id).is_empty());
+
+        set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
+        assert_error_contains(transaction_batch(&mut client, event_id, SWAP_STARTS, "olga").await, "cannot be updated");
+    });
+}
+
+#[test]
+fn transaction_batch_in_replica_mode_goes_to_remote_db() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        let orig = read_run(&mut client, event_id, 10).await;
+        transaction_batch(&mut client, event_id, SWAP_STARTS, "olga").await.expect_err("remote DB error is reported");
+
+        client.remote_sql = Some(|_, _| vec![RpcValue::from(10), RpcValue::from(11)].into());
+        client.broker_requests.clear();
+        client.signals.clear();
+        assert_eq!(transaction_batch(&mut client, event_id, SWAP_STARTS, "olga").await.unwrap().to_cpon(), "[10,11]");
+        // not allowed change does not get to the remote DB
+        let param = r#"{"commands":[{"Delete":{"table":"classes","id":1}}]}"#;
+        assert_error_contains(transaction_batch(&mut client, event_id, param, "olga").await, "cannot be changed");
+        let path = format!("test/qx/remotedb/{event_id}/sql");
+        let requests = client.broker_requests.iter()
+            .filter(|rq| rq.shv_path() == Some(path.as_str()))
+            .map(|rq| (rq.method().unwrap(), rq.param().unwrap().to_cpon()))
+            .collect::<Vec<_>>();
+        assert_eq!(requests, [("transactionBatch", SWAP_STARTS.to_string())]);
+
+        // the replica is changed by recchng of the remote DB only
+        assert_eq!(read_run(&mut client, event_id, 10).await, orig);
+        assert!(take_recchng_signals(&mut client, event_id).is_empty());
+    });
+}
+
 #[test]
 fn update_run_and_competitor_only_by_organizer_in_writable_mode() {
     smol::block_on(async {

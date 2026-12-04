@@ -98,4 +98,8 @@ impl EffectiveMasterDbSqlApi for LocalEventSqlApi {
     async fn delete_record(&self, table: &str, id: RecId, issuer: Option<String>) -> anyhow::Result<bool> {
         self.delete_record_with_recchng(table, id, issuer).await
     }
+
+    async fn transaction_batch(&self, commands: &[RecSqlCommand], issuer: Option<String>) -> anyhow::Result<Vec<RecId>> {
+        self.transaction_batch_with_recchng(commands, issuer).await
+    }
 }
