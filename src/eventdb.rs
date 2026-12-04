@@ -287,6 +287,11 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         }
     },
+    // Card number becomes record id, so lentcards can be accessed by QxSql CRUD API like other tables
+    Migration {
+        version: 31200,
+        up: |conn| rename_column_if_exists(conn, "lentcards", "siId", "id"),
+    },
 ];
 
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, definition: &str) -> anyhow::Result<()> {
@@ -418,6 +423,17 @@ mod tests {
         assert_eq!(source_id, 42);
         let index: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'qxchanges_ix2'", [], |row| row.get(0)).unwrap();
         assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn lentcards_si_id_is_renamed_to_id() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(CREATE_EVENT_DB_SQL).unwrap();
+        conn.execute_batch("INSERT INTO lentcards (siId, note) VALUES (8001234, 'foo')").unwrap();
+        migrate_event_db_connection(&mut conn).unwrap();
+        assert!(!column_exists(&conn, "lentcards", "siId").unwrap());
+        let note: String = conn.query_row("SELECT note FROM lentcards WHERE id = 8001234", [], |row| row.get(0)).unwrap();
+        assert_eq!(note, "foo");
     }
 
     #[test]

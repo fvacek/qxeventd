@@ -21,7 +21,7 @@ const SHA1_123456789: [u8; 20] = [
 ];
 
 /// Latest event DB `db.version`, a pushed DB with this version is not migrated.
-const LATEST_EVENT_DB_VERSION: i64 = 31100;
+const LATEST_EVENT_DB_VERSION: i64 = 31200;
 
 /// Minimal event DB `config` table with the latest `db.version`.
 fn minimal_config_sql() -> String {
