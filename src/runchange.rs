@@ -35,6 +35,7 @@ pub struct RunsRecord {
     pub starttimems: Option<i64>,
     pub finishtimems: Option<i64>,
     pub timems: Option<i64>,
+    pub isrunning: bool,
     pub disqualifiedbyorganizer: bool,
     pub mispunch: bool,
     pub badcheck: bool,
@@ -42,6 +43,8 @@ pub struct RunsRecord {
     pub notfinish: bool,
     pub overtime: bool,
     pub notcompeting: bool,
+    pub cardlent: bool,
+    pub cardreturned: bool,
 }
 
 /// Change of a competitor, param of `updateCompetitor`, it shows in all the stages.
@@ -133,8 +136,8 @@ mod tests {
 
     #[test]
     fn null_clears_and_missing_keeps() {
-        let change: RunChange = parse(r#"{"run_id":1,"run":{"siid":null,"timems":5,"mispunch":false},"op":"Update"}"#).unwrap();
-        assert_eq!(change.run.as_ref().unwrap().to_record(), record_from_slice(&[("siid", DbValue::Null), ("timems", 5.into()), ("mispunch", false.into())]));
+        let change: RunChange = parse(r#"{"run_id":1,"run":{"siid":null,"timems":5,"isrunning":false,"mispunch":false},"op":"Update"}"#).unwrap();
+        assert_eq!(change.run.as_ref().unwrap().to_record(), record_from_slice(&[("siid", DbValue::Null), ("timems", 5.into()), ("isrunning", false.into()), ("mispunch", false.into())]));
         let value = shvproto::to_rpcvalue(&change).unwrap();
         assert_eq!(shvproto::from_rpcvalue::<RunChange>(&value).unwrap(), change);
 
@@ -165,7 +168,7 @@ mod tests {
     fn rpc_type() {
         assert_eq!(RunChange::RPC_TYPE_STR, concat!(
             "{i|n:run_id,{i|n:competitorid,i|n:stageid,i|n:siid,i|n:starttimems,i|n:finishtimems,i|n:timems,",
-            "b|n:disqualifiedbyorganizer,b|n:mispunch,b|n:badcheck,b|n:notstart,b|n:notfinish,b|n:overtime,b|n:notcompeting}|n:run,s[Insert,Update,Delete]:op,s|n:issuer}",
+            "b|n:isrunning,b|n:disqualifiedbyorganizer,b|n:mispunch,b|n:badcheck,b|n:notstart,b|n:notfinish,b|n:overtime,b|n:notcompeting,b|n:cardlent,b|n:cardreturned}|n:run,s[Insert,Update,Delete]:op,s|n:issuer}",
         ));
         assert_eq!(CompetitorChange::RPC_TYPE_STR, "{i|n:competitor_id,{i|n:classid,s|n:firstname,s|n:lastname,s|n:registration}|n:competitor,s[Insert,Update,Delete]:op,s|n:issuer}");
     }
