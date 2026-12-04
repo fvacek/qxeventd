@@ -993,7 +993,7 @@ fn sql_api_node_ls_and_dir() {
         let res = client.call(request(&path, "ls", "", "fanda", AccessLevel::Browse)).await.unwrap();
         assert_eq!(res.to_cpon(), "[]");
         let res = client.call(request(&path, "dir", "", "fanda", AccessLevel::Browse)).await.unwrap().to_cpon();
-        for method in ["query", "exec", "create", "read", "update", "delete"] {
+        for method in ["query", "exec", "create", "read", "update", "delete", "transactionBatch"] {
             assert!(res.contains(&format!(r#""{method}""#)), "{method}: {res}");
         }
     });
@@ -1022,6 +1022,40 @@ fn sql_api_record_lifecycle() {
         assert!(res.as_bool());
         let res = call("read", format!(r#"{{"table":"qxchanges","id":{id}}}"#)).await.unwrap();
         assert!(res.is_null(), "{}", res.to_cpon());
+    });
+}
+
+#[test]
+fn sql_api_transaction_batch() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        let path = format!("eventctl/{event_id}/sql");
+        let create = |status: &str| format!(r#"{{"Create":{{"table":"qxchanges","record":{{"status":"{status}"}}}}}}"#);
+        let update = |id: i64, status: &str| format!(r#"{{"Update":{{"table":"qxchanges","id":{id},"record":{{"status":"{status}"}}}}}}"#);
+        let batch = |commands: &[String]| request(&path, "transactionBatch", &format!(r#"{{"commands":[{}],"issuer":"me"}}"#, commands.join(",")), "fanda", AccessLevel::Read);
+        let statuses = async |client: &mut TestClient| client.call(request(&path, "query", r#"["SELECT status FROM qxchanges ORDER BY id",{}]"#, "fanda", AccessLevel::Read)).await
+            .unwrap().get("rows").unwrap().to_cpon();
+
+        let ids = client.call(batch(&[create("A"), create("B")])).await.unwrap();
+        let ids = ids.as_list().iter().map(RpcValue::as_int).collect::<Vec<_>>();
+        client.signals.clear();
+
+        client.call(batch(&[update(ids[0], "B"), update(ids[1], "A")])).await.unwrap();
+        assert_eq!(statuses(&mut client).await, r#"[["B"],["A"]]"#);
+        let signals = take_recchng_signals(&mut client, event_id);
+        assert_eq!(signals.iter().map(|sig| sig.get("id").unwrap().as_int()).collect::<Vec<_>>(), ids);
+        assert!(signals.iter().all(|sig| sig.get("op").unwrap().as_str() == "Update" && sig.get("issuer").unwrap().as_str() == "me"));
+
+        // nothing is changed nor signalled when one of the commands fails
+        let err = client.call(batch(&[update(ids[0], "C"), update(9999, "C")])).await.unwrap_err();
+        assert!(err.to_string().contains("Batch command 1: Record 9999 does not exist in qxchanges"), "{err}");
+        assert_eq!(statuses(&mut client).await, r#"[["B"],["A"]]"#);
+        assert!(take_recchng_signals(&mut client, event_id).is_empty());
+
+        let stranger = request(&path, "transactionBatch", r#"{"commands":[]}"#, "eve", AccessLevel::Read);
+        assert_permission_denied(client.call(stranger).await);
     });
 }
 

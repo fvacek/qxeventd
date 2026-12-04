@@ -1,9 +1,9 @@
 
 use log::warn;
-use qxsql::sql::{CREATE_PARAMS, CREATE_RESULT, DELETE_PARAMS, DELETE_RESULT, EXEC_PARAMS, EXEC_RESULT, QUERY_PARAMS, QUERY_RESULT, READ_PARAMS, READ_RESULT, UPDATE_PARAMS, UPDATE_RESULT};
+use qxsql::sql::{CREATE_PARAMS, CREATE_RESULT, DELETE_PARAMS, DELETE_RESULT, EXEC_PARAMS, EXEC_RESULT, QUERY_PARAMS, QUERY_RESULT, READ_PARAMS, READ_RESULT, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, UPDATE_PARAMS, UPDATE_RESULT};
 use qxsql::DbValue;
 use qxsql::sql::record_from_slice;
-use qxsql::{QueryAndParams, QxSqlApi, QxSqlApiRecChng, RecDeleteParam, RecInsertParam, RecReadParam, RecUpdateParam};
+use qxsql::{QueryAndParams, QxSqlApi, QxSqlApiRecChng, RecDeleteParam, RecInsertParam, RecReadParam, RecUpdateParam, TransactionBatchParam};
 use serde::{Serialize, Deserialize};
 use crate::eventsqlapi::LocalEventSqlApi;
 use crate::filenode::{META_FILE_APPEND, META_FILE_CRC, META_FILE_READ, META_FILE_SHA1, META_FILE_SIZE, META_FILE_STAT, META_FILE_TRUNCATE, META_FILE_WRITE};
@@ -616,6 +616,7 @@ pub(crate) async fn request_handler(
             const METH_SQL_READ: &str = "read";
             const METH_SQL_UPDATE: &str = "update";
             const METH_SQL_DELETE: &str = "delete";
+            const METH_SQL_TRANSACTION_BATCH: &str = "transactionBatch";
             const EVENTCTL_SQL_NODE_METHODS: &[MetaMethod] = &[
                 META_METHOD_DIR, META_METHOD_LS,
                 MetaMethod::new_static(
@@ -635,6 +636,9 @@ pub(crate) async fn request_handler(
                 ),
                 MetaMethod::new_static(
                     METH_SQL_DELETE, Flags::UserIDRequired, AccessLevel::Write, DELETE_PARAMS, DELETE_RESULT, &[], "",
+                ),
+                MetaMethod::new_static(
+                    METH_SQL_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Write, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
                 ),
             ];
 
@@ -694,6 +698,15 @@ pub(crate) async fn request_handler(
                             sql_api.delete_record_with_recchng(&param.table, param.id, param.issuer).await
                                 .map(|res| res.to_rpcvalue())
                                 .map_err(anyhow_to_rpc_error)
+                        }),
+                        METH_SQL_TRANSACTION_BATCH => m.resolve(rights.await, async move || {
+                            let param = TransactionBatchParam::try_from(rq.param().unwrap_or_default())
+                                .map_err(|err| str_to_rpc_error(&err))?;
+                            let sql_api = LocalEventSqlApi::new(event_id, app_state, client_cmd_tx);
+                            sql_api.transaction_batch_with_recchng(&param.commands, param.issuer).await
+                                .map(|res| res.to_rpcvalue())
+                                // alternate format prints the failed command including the cause
+                                .map_err(|err| str_to_rpc_error(&format!("{err:#}")))
                         }),
                         _ => err_unresolved_request(),
                     }
