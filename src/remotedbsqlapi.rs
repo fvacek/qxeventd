@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use qxsql::{QxSqlApi, RecDeleteParam, RecId, RecUpdateParam};
+use qxsql::{QxSqlApi, RecDeleteParam, RecId, RecSqlCommand, RecUpdateParam, TransactionBatchParam};
 use qxsql::sql::{ExecResult, QueryResult, RecInsertParam};
 use qxsql::sql::Record;
 use shvclient::ClientCommandSender;
@@ -73,6 +73,16 @@ impl QxSqlApi for RemoteEventSqlApi {
         let deleted: bool = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "delete", Some(to_rpcvalue(&param)?), None, None, None::<fn(f64)>).await
             .map_err(call_rpc_error_to_anyhow)?;
         Ok(deleted)
+    }
+
+    async fn transaction_batch(&self, commands: &[RecSqlCommand], issuer: Option<String>) -> anyhow::Result<Vec<RecId>> {
+        let param = TransactionBatchParam {
+            commands: commands.to_vec(),
+            issuer,
+        };
+        let ids: RpcValue = self.rpc_client.call_rpc_method(remote_event_sql_path(self.event_id), "transactionBatch", Some(to_rpcvalue(&param)?), None, None, None::<fn(f64)>).await
+            .map_err(call_rpc_error_to_anyhow)?;
+        Ok(from_rpcvalue(&ids)?)
     }
 }
 

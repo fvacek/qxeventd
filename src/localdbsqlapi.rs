@@ -1,6 +1,7 @@
+use anyhow::Context;
 use async_sqlite::rusqlite::types::ValueRef;
 use async_trait::async_trait;
-use qxsql::{DbValue, RecChng, sql::{DbField, ExecResult, QueryResult}};
+use qxsql::{DbValue, RecChng, RecId, RecSqlCommand, sql::{DbField, ExecResult, QueryResult}};
 use qxsql::sql::Record;
 use shvclient::ClientCommandSender;
 
@@ -31,6 +32,11 @@ impl qxsql::QxSqlApi for LocalDbSqlApi {
         let empty_params = Record::default();
         let params = params.unwrap_or(&empty_params);
         sql_exec(&self.0, query, params).await
+    }
+    async fn transaction_batch(&self, commands: &[RecSqlCommand], _issuer: Option<String>) -> anyhow::Result<Vec<RecId>> {
+        let commands = commands.to_vec();
+        // The closure can fail only with an SQLite error, so the result of the batch is passed inside.
+        self.0.conn_mut(move |conn| Ok(sql_transaction_batch(conn, &commands))).await?
     }
 }
 
@@ -82,6 +88,44 @@ pub(crate) fn create_param_refs(params: &[(String, async_sqlite::rusqlite::types
         .collect()
 }
 
+fn read_query_result(stmt: &mut async_sqlite::rusqlite::Statement<'_>, param_refs: &[(&str, &dyn async_sqlite::rusqlite::ToSql)]) -> Result<QueryResult, async_sqlite::rusqlite::Error> {
+    let fields: Vec<DbField> = stmt.column_names().iter().map(|s| DbField { name: s.to_string() }).collect();
+    let rows = stmt
+        .query_map(param_refs, |row| {
+            let mut rec: Vec<DbValue> = Vec::new();
+            for i in 0..fields.len() {
+                let value = row.get_ref(i)?; // <-- get a ValueRef (borrowed SQL value)
+                match value {
+                    ValueRef::Null => rec.push(DbValue::Null),
+                    ValueRef::Integer(i) => rec.push(i.into()),
+                    ValueRef::Real(r) => rec.push(r.into()),
+                    ValueRef::Text(t) => rec.push(String::from_utf8_lossy(t).to_string().into()),
+                    ValueRef::Blob(b) => rec.push(b.into()),
+                };
+            }
+            Ok(rec)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(QueryResult { fields, rows })
+}
+
+/// The transaction is rolled back when dropped without commit, i.e. on any error.
+fn sql_transaction_batch(conn: &mut async_sqlite::rusqlite::Connection, commands: &[RecSqlCommand]) -> anyhow::Result<Vec<RecId>> {
+    let tx = conn.transaction_with_behavior(async_sqlite::rusqlite::TransactionBehavior::Immediate)?;
+    let ids = commands.iter().enumerate()
+        .map(|(ix, command)| sql_batch_command(&tx, command).with_context(|| format!("Batch command {ix}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    tx.commit()?;
+    Ok(ids)
+}
+
+fn sql_batch_command(conn: &async_sqlite::rusqlite::Connection, command: &RecSqlCommand) -> anyhow::Result<RecId> {
+    let (query, params) = command.to_query()?;
+    let params = process_record_params(&params)?;
+    let result = read_query_result(&mut conn.prepare(&query)?, &create_param_refs(&params))?;
+    command.check_result(&result)
+}
+
 async fn sql_query(
     db_pool: &async_sqlite::Pool,
     query: &str,
@@ -98,24 +142,7 @@ async fn sql_query(
             if read_only && !stmt.readonly() {
                 return Ok(None);
             }
-            let fields: Vec<DbField> = stmt.column_names().iter().map(|s| DbField { name: s.to_string() }).collect();
-            let rows = stmt
-                .query_map(&param_refs[..], |row| {
-                    let mut rec: Vec<DbValue> = Vec::new();
-                    for i in 0..fields.len() {
-                        let value = row.get_ref(i)?; // <-- get a ValueRef (borrowed SQL value)
-                        match value {
-                            ValueRef::Null => rec.push(DbValue::Null),
-                            ValueRef::Integer(i) => rec.push(i.into()),
-                            ValueRef::Real(r) => rec.push(r.into()),
-                            ValueRef::Text(t) => rec.push(String::from_utf8_lossy(t).to_string().into()),
-                            ValueRef::Blob(b) => rec.push(b.into()),
-                        };
-                    }
-                    Ok(rec)
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Some(QueryResult { fields, rows }))
+            read_query_result(&mut stmt, &param_refs).map(Some)
         })
         .await?;
     table.ok_or_else(|| anyhow::anyhow!("Only read-only statements are allowed in query, use exec to modify data"))
@@ -137,4 +164,44 @@ async fn sql_exec(
         })
         .await?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qxsql::{QxSqlApi, sql::record_from_slice};
+
+    fn update(id: i64, start: DbValue) -> RecSqlCommand {
+        RecSqlCommand::Update { table: "runs".into(), id: id.into(), record: record_from_slice(&[("starttimems", start)]) }
+    }
+
+    async fn starts(sql_api: &LocalDbSqlApi) -> Vec<Vec<DbValue>> {
+        sql_api.query("SELECT id, starttimems FROM runs ORDER BY id", None).await.unwrap().rows
+    }
+
+    #[test]
+    fn transaction_batch_is_atomic() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = async_sqlite::PoolBuilder::new().path(dir.path().join("test.db")).open().await.unwrap();
+            let sql_api = LocalDbSqlApi::new_without_recchng(pool);
+            sql_api.exec("CREATE TABLE runs (id INTEGER PRIMARY KEY, starttimems INTEGER)", None).await.unwrap();
+            sql_api.exec("INSERT INTO runs VALUES (1, 10), (2, 20)", None).await.unwrap();
+
+            let ids = sql_api.transaction_batch(&[update(1, 20.into()), update(2, 10.into())], None).await.unwrap();
+            assert_eq!(ids, vec![1.into(), 2.into()]);
+            let swapped = vec![vec![1.into(), 20.into()], vec![2.into(), 10.into()]];
+            assert_eq!(starts(&sql_api).await, swapped);
+
+            let delete = RecSqlCommand::Delete { table: "runs".into(), id: 2.into() };
+            let err = sql_api.transaction_batch(&[update(1, DbValue::Null), delete.clone(), update(3, 0.into())], None).await.unwrap_err();
+            assert_eq!(format!("{err:#}"), "Batch command 2: Record 3 does not exist in runs");
+            assert_eq!(starts(&sql_api).await, swapped);
+
+            let create = RecSqlCommand::Create { table: "runs".into(), record: record_from_slice(&[("starttimems", 30.into())]) };
+            let ids = sql_api.transaction_batch(&[create, update(1, DbValue::Null), delete], None).await.unwrap();
+            assert_eq!(ids, vec![3.into(), 1.into(), 2.into()]);
+            assert_eq!(starts(&sql_api).await, vec![vec![1.into(), DbValue::Null], vec![3.into(), 30.into()]]);
+        });
+    }
 }

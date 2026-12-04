@@ -4,7 +4,7 @@ use async_sqlite::Pool;
 use async_trait::async_trait;
 use qxsql::sql::{ExecResult, QueryResult, RecChng};
 use qxsql::sql::Record;
-use qxsql::{QxSqlApiRecChng, RecId};
+use qxsql::{QxSqlApiRecChng, RecId, RecSqlCommand};
 use shvclient::ClientCommandSender;
 use crate::localdbsqlapi::LocalDbSqlApi;
 use crate::runchange::EffectiveMasterDbSqlApi;
@@ -60,6 +60,13 @@ impl qxsql::QxSqlApi for LocalEventSqlApi {
         let db = event.use_db().await?;
         let qxsql = LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone());
         qxsql.exec(query, params).await
+    }
+
+    async fn transaction_batch(&self, commands: &[RecSqlCommand], issuer: Option<String>) -> anyhow::Result<Vec<RecId>> {
+        let event = self.opened_event().await?;
+        let db = event.use_db().await?;
+        let qxsql = LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone());
+        qxsql.transaction_batch(commands, issuer).await
     }
 }
 
