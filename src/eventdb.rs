@@ -287,10 +287,27 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         }
     },
-    // Card number becomes record id, so lentcards can be accessed by QxSql CRUD API like other tables
+    // Add surrogate primary key lentcards.id, so lentcards can be accessed by QxSql CRUD API
+    // like other tables, siId is kept as a unique column. Must match QuickEvent migrate_31200().
     Migration {
         version: 31200,
-        up: |conn| rename_column_if_exists(conn, "lentcards", "siId", "id"),
+        up: |conn| {
+            if !column_exists(conn, "lentcards", "id")? {
+                // SQLite cannot change primary key of existing table, it must be recreated
+                conn.execute_batch("
+                    ALTER TABLE lentcards RENAME TO lentcards_old;
+                    CREATE TABLE lentcards (
+                        id integer PRIMARY KEY,
+                        siId integer NOT NULL UNIQUE,
+                        ignored boolean NOT NULL DEFAULT 0,
+                        note character varying
+                    );
+                    INSERT INTO lentcards (siId, ignored, note) SELECT siId, ignored, note FROM lentcards_old ORDER BY siId;
+                    DROP TABLE lentcards_old;
+                ")?;
+            }
+            Ok(())
+        }
     },
 ];
 
@@ -426,14 +443,17 @@ mod tests {
     }
 
     #[test]
-    fn lentcards_si_id_is_renamed_to_id() {
+    fn lentcards_get_surrogate_id() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(CREATE_EVENT_DB_SQL).unwrap();
-        conn.execute_batch("INSERT INTO lentcards (siId, note) VALUES (8001234, 'foo')").unwrap();
+        conn.execute_batch("INSERT INTO lentcards (siId, ignored, note) VALUES (8001234, 1, 'foo'), (8001000, 0, NULL)").unwrap();
         migrate_event_db_connection(&mut conn).unwrap();
-        assert!(!column_exists(&conn, "lentcards", "siId").unwrap());
-        let note: String = conn.query_row("SELECT note FROM lentcards WHERE id = 8001234", [], |row| row.get(0)).unwrap();
-        assert_eq!(note, "foo");
+        let cards = conn.prepare("SELECT id, siId, ignored, note FROM lentcards ORDER BY id").unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
+            .collect::<Result<Vec<(i64, i64, bool, Option<String>)>, _>>().unwrap();
+        assert_eq!(cards, [(1, 8001000, false, None), (2, 8001234, true, Some("foo".to_string()))]);
+        // siId stays unique
+        assert!(conn.execute("INSERT INTO lentcards (siId) VALUES (8001234)", []).is_err());
     }
 
     #[test]
