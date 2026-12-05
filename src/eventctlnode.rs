@@ -20,7 +20,7 @@ use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
 use crate::qe::EventConfig;
-use crate::qefeed::{self, FeedOp, LateEntryUpdate, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
+use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, DATA_TYPE_LATE_ENTRY, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
@@ -33,7 +33,7 @@ enum EventCtlNode {
     EventSqlApi(EventId),
     PushEventDbFileNode(EventId),
     PullEventDbFileNode(EventId),
-    LateEntriesNode(EventId),
+    QxChangesFeedNode(EventId),
 }
 
 impl EventCtlNode {
@@ -50,7 +50,7 @@ impl EventCtlNode {
             "sql" => Ok(Self::EventSqlApi(event_id)),
             "pushDb" => Ok(Self::PushEventDbFileNode(event_id)),
             "pullDb" => Ok(Self::PullEventDbFileNode(event_id)),
-            "lateEntries" => Ok(Self::LateEntriesNode(event_id)),
+            "qxChangesFeed" => Ok(Self::QxChangesFeedNode(event_id)),
             _ => Err(anyhow::anyhow!("invalid path: {}", path))
         }
     }
@@ -64,6 +64,26 @@ struct EventIdParam {
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
 struct ApiTokenParam {
     api_token: String,
+}
+
+/// `[api_token, ReadCard]`
+struct PushReadCardParam {
+    api_token: String,
+    card: ReadCard,
+}
+
+impl PushReadCardParam {
+    const RPC_TYPE_STR: &str = const_format::concatcp!("[s:api_token,", ReadCard::RPC_TYPE_STR, ":card]");
+
+    fn try_from_rpcvalue(value: &RpcValue) -> anyhow::Result<Self> {
+        let [api_token, card] = value.as_list().as_slice() else {
+            anyhow::bail!("Invalid pushReadCard param, [api_token, ReadCard] expected, got: {}", value.to_cpon());
+        };
+        if !api_token.is_string() {
+            anyhow::bail!("Invalid pushReadCard api_token, string expected, got: {}", api_token.to_cpon());
+        }
+        Ok(Self { api_token: api_token.as_str().to_string(), card: ReadCard::try_from_rpcvalue(card)? })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
@@ -124,6 +144,7 @@ struct ListEventsResult {
 /// | `eventctl`          | `readEventRecord`                                               | ✓            | ✓              | Service   | Service              | Service |
 /// | `eventctl`          | `updateEventRecord`                                             | ✓            | Service        | Service   | Service              | Service |
 /// | `eventctl`          | `deleteEvent`                                                   | ✓            | ✗              | ✗         | ✗                    | ✗       |
+/// | `eventctl`          | `pushReadCard` (the API token in the param authorizes it)       | Write        | Write          | Write     | Write                | Write   |
 /// | `eventctl/<id>`     | `status`, `isOpen`, `eventDbMode`                               | ✓            | ✓              | ✓         | ✓                    | ✓       |
 /// | `eventctl/<id>`     | `updateLateEntry`                                               | ✓            | ✓              | ✓         | ✓ ¹                  | ✗       |
 /// | `eventctl/<id>`     | `updateRun`, `updateCompetitor` (Master, Replica mode)          | ✓            | ✓              | ✓         | Write                | Write   |
@@ -135,7 +156,7 @@ struct ListEventsResult {
 /// | `eventctl/<id>/config/**` | `set` (Master DB mode only)                               | ✓            | ✓              | Write     | Write                | Write   |
 /// | `eventctl/<id>/pushDb` | `stat`, `size`, `crc`, `sha1`, `read`, `write`, `truncate`, `append`, `commit` | ✓            | ✓ | Service | Service              | Service |
 /// | `eventctl/<id>/pullDb` | `stat`, `size`, `crc`, `sha1`, `read`, `snapshot`            | ✓            | ✓              | ✓         | Service              | Service |
-/// | `eventctl/<id>/lateEntries` | `lastId`, `read`, `trim`                                | ✓            | ✓              | Service   | Service              | Service |
+/// | `eventctl/<id>/qxChangesFeed` | `lastId`, `count`, `read`, `trim`                     | ✓            | ✓              | Service   | Service              | Service |
 ///
 /// ¹ Only the caller's own pending late entries can be changed.
 ///
@@ -333,6 +354,7 @@ pub(crate) async fn request_handler(
             const METH_DELETE_EVENT: &str = "deleteEvent";
             const METH_LIST_EVENTS: &str = "listEvents";
             const METH_EVENT_DATA: &str = "eventData";
+            const METH_PUSH_READ_CARD: &str = "pushReadCard";
             const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
                 META_METHOD_DIR,
                 META_METHOD_LS,
@@ -363,6 +385,11 @@ pub(crate) async fn request_handler(
                 ),
                 MetaMethod::new_static(
                     METH_EVENT_DATA, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR, &[], "",
+                ),
+                MetaMethod::new_static(
+                    // the API token authorizes the push, the card readout is queued in the event qxChangesFeed for QuickEvent,
+                    // returns the feed record ID
+                    METH_PUSH_READ_CARD, Flags::None, AccessLevel::Write, PushReadCardParam::RPC_TYPE_STR, "i", &[], "",
                 ),
             ];
 
@@ -470,6 +497,31 @@ pub(crate) async fn request_handler(
                                 rec.to_rpcvalue()
                             }).map_err(anyhow_to_rpc_error)
                         }),
+                        METH_PUSH_READ_CARD => {
+                            let p = match PushReadCardParam::try_from_rpcvalue(rq.param().unwrap_or_default()) {
+                                Ok(params) => params,
+                                Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
+                            };
+                            m.resolve(EVENTCTL_ROOT_METHODS, async move || {
+                                let event_id = app_state.read().await.api_token_to_event_id(&p.api_token).await
+                                    .map_err(anyhow_to_rpc_error)?;
+                                open_event(app_state.clone(), event_id, client_cmd_tx.clone()).await
+                                    .map_err(anyhow_to_rpc_error)?;
+                                let update = QxChangeUpdate {
+                                    id: 0,
+                                    created: chrono::Utc::now().fixed_offset(),
+                                    user_id: sanitize_user_id(&rq).map(str::to_string),
+                                    stage_id: None,
+                                    change_id: None,
+                                    data: QxChangeData::ReadCard(p.card),
+                                };
+                                let event = State::opened_event(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+                                let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
+                                let id = qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?;
+                                emit_feed_last_id_chng(&client_cmd_tx, event_id, id);
+                                Ok(RpcValue::from(id))
+                            })
+                        },
                         _ => err_unresolved_request(),
                     }
                 }
@@ -523,7 +575,7 @@ pub(crate) async fn request_handler(
             match Method::from_request(&rq) {
                 Method::Dir(dir) => dir.resolve(EVENTCTL_NODE_METHODS),
                 Method::Ls(ls) => ls.resolve(EVENTCTL_NODE_METHODS, async move || {
-                    Ok(vec!["config".into(), "sql".into(), "pushDb".into(), "pullDb".into(), "lateEntries".into()])
+                    Ok(vec!["config".into(), "sql".into(), "pushDb".into(), "pullDb".into(), "qxChangesFeed".into()])
                 }),
                 Method::Other(m) => {
                     let method = m.method();
@@ -551,7 +603,7 @@ pub(crate) async fn request_handler(
                                     return Err(str_to_rpc_error(&format!("Late entries cannot be updated in {db_mode:?} DB mode")));
                                 }
                                 if db_mode == EventDbMode::Replica {
-                                    // QuickEvent picks the update up from the late entries feed, checks it and applies it to the master DB.
+                                    // QuickEvent picks the update up from the qxChangesFeed, checks it and applies it to the master DB.
                                     return append_late_entry_update(&app_state, event_id, params, user_id, &client_cmd_tx).await;
                                 }
                                 let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
@@ -769,35 +821,11 @@ pub(crate) async fn request_handler(
                 }
             }
         }
-        EventCtlNode::LateEntriesNode(event_id) => {
-            const LATE_ENTRIES_FEED_NODE_METHODS: &[MetaMethod] = &[
+        EventCtlNode::QxChangesFeedNode(event_id) => {
+            const QXCHANGES_FEED_NODE_METHODS: &[MetaMethod] = &[
                 META_METHOD_DIR, META_METHOD_LS, META_FEED_LAST_ID, META_FEED_COUNT, META_FEED_READ, META_FEED_TRIM,
             ];
-            let methods = LATE_ENTRIES_FEED_NODE_METHODS;
-            match Method::from_request(&rq) {
-                Method::Dir(dir) => dir.resolve(methods),
-                Method::Ls(ls) => ls.resolve(methods, async move || Ok(vec![])),
-                Method::Other(m) => {
-                    let op = match FeedOp::from_request(m.method(), rq.param().unwrap_or_default()) {
-                        Some(Ok(op)) => op,
-                        Some(Err(err)) => return resolve_error(&m, methods, err),
-                        None => return err_unresolved_request(),
-                    };
-                    let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), m.method().to_owned(), methods).await;
-                    m.resolve(rights, async move || {
-                        let event = State::opened_event(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
-                        let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
-                        let result = match op {
-                            FeedOp::LastId => qefeed::late_entries_last_id(&db).await.map(RpcValue::from),
-                            FeedOp::Count => qefeed::late_entries_count(&db).await.map(RpcValue::from),
-                            FeedOp::Read { ids_above, count } => qefeed::read_late_entry_updates(&db, ids_above, count).await
-                                .map(|updates| updates.iter().map(LateEntryUpdate::to_rpcvalue).collect::<Vec<_>>().into()),
-                            FeedOp::Trim { up_to_id } => qefeed::trim_late_entry_updates(&db, up_to_id).await.map(RpcValue::from),
-                        };
-                        result.map_err(anyhow_to_rpc_error)
-                    })
-                }
-            }
+            resolve_feed_request(rq, app_state, event_id, QXCHANGES_FEED_NODE_METHODS).await
         }
         EventCtlNode::PullEventDbFileNode(event_id) => {
             const METH_PULL_DB_SNAPSHOT: &str = "snapshot";
@@ -838,6 +866,43 @@ pub(crate) async fn request_handler(
     }
 }
 
+/// Handles a request of the event qefeed DB record log node.
+async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_id: EventId, methods: &'static [MetaMethod]) -> RequestHandlerResult {
+    match Method::from_request(&rq) {
+        Method::Dir(dir) => dir.resolve(methods),
+        Method::Ls(ls) => ls.resolve(methods, async move || Ok(vec![])),
+        Method::Other(m) => {
+            let op = match FeedOp::from_request(m.method(), rq.param().unwrap_or_default()) {
+                Some(Ok(op)) => op,
+                Some(Err(err)) => return resolve_error(&m, methods, err),
+                None => return err_unresolved_request(),
+            };
+            let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), m.method().to_owned(), methods).await;
+            m.resolve(rights, async move || {
+                let event = State::opened_event(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+                let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
+                let result = match op {
+                    FeedOp::LastId => qefeed::last_id(&db).await.map(RpcValue::from),
+                    FeedOp::Count => qefeed::count(&db).await.map(RpcValue::from),
+                    FeedOp::Read { ids_above, count } => qefeed::read(&db, ids_above, count, None).await
+                        .map(|updates| updates.into_iter().map(|update| QxChangeFeedRecord::from(update).to_rpcvalue()).collect::<Vec<_>>().into()),
+                    FeedOp::Trim { up_to_id } => qefeed::trim(&db, up_to_id).await.map(RpcValue::from),
+                };
+                result.map_err(anyhow_to_rpc_error)
+            })
+        }
+    }
+}
+
+/// Emits the new last ID of the `eventctl/<event_id>/qxChangesFeed` node.
+fn emit_feed_last_id_chng(client_cmd_tx: &ClientCommandSender, event_id: EventId, last_id: i64) {
+    let message = RpcMessage::new_signal_with_source(format!("eventctl/{event_id}/qxChangesFeed"), SIG_LAST_ID_CHNG, qefeed::METH_LAST_ID)
+        .with_param(last_id);
+    if let Err(err) = client_cmd_tx.send_message(message) {
+        warn!("Failed to send {SIG_LAST_ID_CHNG} signal for event {event_id}: {err}");
+    }
+}
+
 fn parse_sha1_param(param: &RpcValue) -> anyhow::Result<Vec<u8>> {
     let sha1 = <&[u8]>::try_from(param).map_err(|e| anyhow::anyhow!("Invalid SHA-1 param: {e}"))?;
     if sha1.len() != 20 {
@@ -864,33 +929,29 @@ struct LateEntryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issuer: Option<String>,
 }
-/// Appends the late entry update to the event's late entries feed and emits its new size.
+/// Appends the late entry update to the event qxChangesFeed and emits its new last ID.
 /// Returns the ID of the appended record for a new late entry, `true` for a change of an existing one.
 async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId, params: LateEntryParams, user_id: String, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
     if params.change_id.is_none() && params.late_entry.is_none() {
         return Err(str_to_rpc_error("Run or Class ID is required"));
     }
-    let update = LateEntryUpdate {
+    let update = QxChangeUpdate {
         id: 0,
         created: chrono::Utc::now().fixed_offset(),
-        user_id,
-        stage_id: params.stage_id,
+        user_id: Some(user_id),
+        stage_id: Some(params.stage_id),
         change_id: params.change_id,
-        late_entry: params.late_entry,
+        data: QxChangeData::LateEntry(params.late_entry),
     };
     let event = State::opened_event(app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
     let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
-    let id = qefeed::append_late_entry_update(&db, &update).await.map_err(anyhow_to_rpc_error)?;
-    let message = RpcMessage::new_signal_with_source(format!("eventctl/{event_id}/lateEntries"), SIG_LAST_ID_CHNG, qefeed::METH_LAST_ID)
-        .with_param(id);
-    if let Err(err) = client_cmd_tx.send_message(message) {
-        warn!("Failed to send {SIG_LAST_ID_CHNG} signal for event {event_id}: {err}");
-    }
+    let id = qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?;
+    emit_feed_last_id_chng(client_cmd_tx, event_id, id);
     Ok(if update.change_id.is_some() { RpcValue::from(true) } else { RpcValue::from(id) })
 }
 
 /// Writes the late entry change to the master event DB, it has to be checked by [`check_late_entry_change`]
-/// or come from the late entries feed, where it was authorized.
+/// or come from the qxChangesFeed, where it was authorized.
 /// Returns the `qxchanges` ID of a new late entry, whether an existing one was changed or dropped otherwise.
 async fn write_late_entry_change(qxsql: &LocalEventSqlApi, params: LateEntryParams, user_id: String, created: chrono::DateTime<chrono::FixedOffset>) -> Result<RpcValue, RpcError> {
     if let Some(qxchange_id) = params.change_id {
@@ -929,8 +990,9 @@ async fn write_late_entry_change(qxsql: &LocalEventSqlApi, params: LateEntryPara
 
 /// Applies late entry updates queued in the feed in Replica DB mode to the master event DB,
 /// once the event is in Master DB mode. The updates were authorized when they were queued, so they
-/// are applied as they are. Applied updates are trimmed from the feed, the replay stops on a DB error,
-/// so the rest is applied next time. Returns the number of applied updates.
+/// are applied as they are. Applied updates are removed from the feed, other changes (e.g. read cards)
+/// stay there for QuickEvent. The replay stops on a DB error, so the rest is applied next time.
+/// Returns the number of applied updates.
 pub(crate) async fn replay_queued_late_entries(app_state: &SharedAppState, event_id: EventId, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<usize> {
     let event = State::opened_event(app_state, event_id).await?;
     // Concurrent replays would apply the same updates twice.
@@ -943,24 +1005,27 @@ pub(crate) async fn replay_queued_late_entries(app_state: &SharedAppState, event
         }
         let updates = {
             let db = event.use_qefeed_db().await?;
-            qefeed::read_late_entry_updates(&db, 0, qefeed::MAX_READ_RECORDS).await?
+            qefeed::read(&db, 0, qefeed::MAX_READ_RECORDS, Some(DATA_TYPE_LATE_ENTRY)).await?
         };
         if updates.is_empty() {
             return Ok(applied);
         }
         for update in updates {
             let update_id = update.id;
+            let (QxChangeData::LateEntry(late_entry), Some(stage_id), Some(user_id)) = (update.data, update.stage_id, update.user_id) else {
+                anyhow::bail!("Queued late entry update {update_id} of event {event_id} is missing its stage or user ID");
+            };
             let params = LateEntryParams {
-                stage_id: update.stage_id,
+                stage_id,
                 change_id: update.change_id,
-                late_entry: update.late_entry,
+                late_entry,
                 issuer: None,
             };
-            write_late_entry_change(&qxsql, params, update.user_id, update.created).await
+            write_late_entry_change(&qxsql, params, user_id, update.created).await
                 .map_err(|err| anyhow::anyhow!("Failed to apply queued late entry update {update_id} of event {event_id}: {err}"))?;
             applied += 1;
             let db = event.use_qefeed_db().await?;
-            qefeed::trim_late_entry_updates(&db, update_id).await?;
+            qefeed::remove(&db, update_id).await?;
         }
     }
 }

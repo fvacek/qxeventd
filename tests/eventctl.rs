@@ -1558,8 +1558,8 @@ fn late_entry_changed_only_by_author_or_organizer_while_pending() {
     });
 }
 
-fn late_entries_request(event_id: i64, method: &str, param: &str, user: &str, access: AccessLevel) -> RpcMessage {
-    request(&format!("eventctl/{event_id}/lateEntries"), method, param, user, access)
+fn qxchanges_feed_request(event_id: i64, method: &str, param: &str, user: &str, access: AccessLevel) -> RpcMessage {
+    request(&format!("eventctl/{event_id}/qxChangesFeed"), method, param, user, access)
 }
 
 async fn qxchanges_count(client: &mut TestClient, event_id: i64) -> i64 {
@@ -1586,7 +1586,7 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
             .filter(|sig| sig.method() == Some("lastIdChng"))
             .map(|sig| (sig.shv_path().unwrap_or_default().to_string(), sig.param().cloned().unwrap_or_else(RpcValue::null)))
             .collect();
-        assert_eq!(last_id_chng, [(format!("eventctl/{event_id}/lateEntries"), RpcValue::from(1))]);
+        assert_eq!(last_id_chng, [(format!("eventctl/{event_id}/qxChangesFeed"), RpcValue::from(1))]);
         assert_eq!(update_late_entry(&mut client, event_id, &change_entry(2, existing_id, 5), "olga").await.unwrap(), RpcValue::from(true));
         assert_eq!(update_late_entry(&mut client, event_id, &drop_entry(2, existing_id), "eve@example.com").await.unwrap(), RpcValue::from(true));
         assert!(client.broker_requests.is_empty(), "{:?}", client.broker_requests);
@@ -1600,7 +1600,7 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
 
         // QuickEvent reads the feed
         let call = async |client: &mut TestClient, method: &str, param: &str| {
-            client.call(with_api_token(late_entries_request(event_id, method, param, "qe", AccessLevel::Read), &api_token)).await.unwrap()
+            client.call(with_api_token(qxchanges_feed_request(event_id, method, param, "qe", AccessLevel::Read), &api_token)).await.unwrap()
         };
         assert_eq!(call(&mut client, "lastId", "").await, RpcValue::from(3));
         let records = call(&mut client, "read", "[0,10]").await;
@@ -1611,13 +1611,14 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
         assert_eq!(record(0)["user_id"].as_str(), "eve@example.com");
         assert_eq!(record(0)["stage_id"], RpcValue::from(3));
         assert!(record(0)["change_id"].is_null());
-        assert_eq!(record(0)["late_entry"].to_cpon(), r#"{"kind":{"NewEntry":{"classId":6}},"lastname":"Novak"}"#);
+        assert_eq!(record(0)["data_type"].as_str(), "LateEntry");
+        assert_eq!(record(0)["data"].to_cpon(), r#"{"kind":{"NewEntry":{"classId":6}},"lastname":"Novak"}"#);
         assert!(record(0)["created"].to_cpon().starts_with("d\""), "{}", record(0)["created"].to_cpon());
         assert_eq!(record(1)["user_id"].as_str(), "olga");
         assert_eq!(record(1)["change_id"], RpcValue::from(existing_id));
-        assert_eq!(record(1)["late_entry"].as_map()["lastname"].as_str(), "Dvorak");
+        assert_eq!(record(1)["data"].as_map()["lastname"].as_str(), "Dvorak");
         assert_eq!(record(2)["change_id"], RpcValue::from(existing_id));
-        assert!(record(2)["late_entry"].is_null());
+        assert!(record(2)["data"].is_null());
         let res = call(&mut client, "read", "[1,1]").await;
         assert_eq!(res.as_list().iter().map(|r| r.as_map()["id"].as_int()).collect::<Vec<_>>(), [2]);
 
@@ -1638,8 +1639,8 @@ fn late_entries_feed_access_rights() {
         let event_id = open_event_for_late_entries(&mut client).await;
 
         let res = client.call(request(&format!("eventctl/{event_id}"), "ls", "", "fanda", AccessLevel::Browse)).await.unwrap();
-        assert!(res.to_cpon().contains(r#""lateEntries""#), "{}", res.to_cpon());
-        let res = client.call(late_entries_request(event_id, "dir", "", "fanda", AccessLevel::Browse)).await.unwrap().to_cpon();
+        assert!(res.to_cpon().contains(r#""qxChangesFeed""#), "{}", res.to_cpon());
+        let res = client.call(qxchanges_feed_request(event_id, "dir", "", "fanda", AccessLevel::Browse)).await.unwrap().to_cpon();
         for method in ["lastId", "read", "trim", "lastIdChng"] {
             assert!(res.contains(&format!(r#""{method}""#)), "{method}: {res}");
         }
@@ -1647,17 +1648,17 @@ fn late_entries_feed_access_rights() {
         for (method, param) in [("lastId", ""), ("read", "[0,10]"), ("trim", "0")] {
             // neither a competitor nor an organizer member can access the feed
             for user in ["eve@example.com", "olga", "qxanonymous"] {
-                assert_permission_denied(client.call(late_entries_request(event_id, method, param, user, AccessLevel::Read)).await);
+                assert_permission_denied(client.call(qxchanges_feed_request(event_id, method, param, user, AccessLevel::Read)).await);
             }
-            client.call(late_entries_request(event_id, method, param, "fanda", AccessLevel::Read)).await.expect("owner");
-            client.call(late_entries_request(event_id, method, param, "admin", AccessLevel::Service)).await.expect("admin");
+            client.call(qxchanges_feed_request(event_id, method, param, "fanda", AccessLevel::Read)).await.expect("owner");
+            client.call(qxchanges_feed_request(event_id, method, param, "admin", AccessLevel::Service)).await.expect("admin");
         }
-        assert!(client.call(late_entries_request(event_id, "read", "[-1,10]", "fanda", AccessLevel::Read)).await.is_err());
-        assert!(client.call(late_entries_request(event_id, "write", "", "fanda", AccessLevel::Read)).await.is_err());
+        assert!(client.call(qxchanges_feed_request(event_id, "read", "[-1,10]", "fanda", AccessLevel::Read)).await.is_err());
+        assert!(client.call(qxchanges_feed_request(event_id, "write", "", "fanda", AccessLevel::Read)).await.is_err());
 
         // the feed is a part of the opened event API
         client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
-        assert_error_contains(client.call(late_entries_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await, "not open");
+        assert_error_contains(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await, "not open");
     });
 }
 
@@ -1678,6 +1679,9 @@ fn late_entries_queued_in_replica_mode_are_applied_in_master_mode() {
 
         update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
         update_late_entry(&mut client, event_id, &change_entry(2, existing_id, 5), "olga").await.unwrap();
+        // a read card is queued among the late entries
+        let api_token = read_event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["api_token"].as_str().to_string();
+        assert_eq!(client.call(push_read_card_request(&api_token, 8001234, "reader")).await.unwrap(), RpcValue::from(3));
         update_late_entry(&mut client, event_id, &new_entry(2, 7), "eve@example.com").await.unwrap();
         // queued updates were authorized, they are applied as they are
         client.call(request(&format!("eventctl/{event_id}"), "updateLateEntry", &drop_entry(2, existing_id), "admin", AccessLevel::Service)).await.unwrap();
@@ -1690,10 +1694,11 @@ fn late_entries_queued_in_replica_mode_are_applied_in_master_mode() {
         assert!(rows[0].starts_with(r#"["eve@example.com",3,"classes",6,"#) && rows[0].contains("Novak"), "{}", rows[0]);
         assert!(rows[1].starts_with(r#"["eve@example.com",2,"classes",7,"#), "{}", rows[1]);
 
-        // the feed is consumed
-        let feed = client.call(late_entries_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
-        assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
-        assert_eq!(client.call(late_entries_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await.unwrap(), RpcValue::from(4));
+        // the late entries are consumed, the read card is left for QuickEvent
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        let feed: Vec<_> = feed.as_list().iter().map(|r| (r.as_map()["id"].as_int(), r.as_map()["data_type"].as_str().to_string())).collect();
+        assert_eq!(feed, [(3, "ReadCard".to_string())]);
+        assert_eq!(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await.unwrap(), RpcValue::from(5));
 
         // switching the mode again does not apply anything twice
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
@@ -1715,7 +1720,7 @@ fn late_entries_queued_in_replica_mode_are_applied_when_closed_event_is_opened()
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
         assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before + 1);
-        let feed = client.call(late_entries_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
         assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
     });
 }
@@ -1986,5 +1991,65 @@ fn update_run_and_competitor_only_by_organizer_in_writable_mode() {
         set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
         assert_error_contains(update_run(&mut client, event_id, run_param, "olga").await, "cannot be updated");
         assert_error_contains(update_competitor(&mut client, event_id, competitor_param, "olga").await, "cannot be updated");
+    });
+}
+
+fn read_card_cpon(card_number: i64) -> String {
+    format!(r#"{{"cardNumber":{card_number},"checkTime":36000,"startTime":36060,"finishTime":37000,"punches":[{{"code":31,"time":1764493200000}},{{"code":32,"time":1764493260000}}]}}"#)
+}
+
+fn push_read_card_request(api_token: &str, card_number: i64, user: &str) -> RpcMessage {
+    request("eventctl", "pushReadCard", &format!(r#"["{api_token}",{}]"#, read_card_cpon(card_number)), user, AccessLevel::Write)
+}
+
+#[test]
+fn push_read_card_is_queued_in_qxchanges_feed() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, api_token) = create_event(&mut client, "fanda").await;
+        let res = client.call(request("eventctl", "dir", "", "fanda", AccessLevel::Browse)).await.unwrap();
+        assert!(res.to_cpon().contains(r#""pushReadCard""#), "{}", res.to_cpon());
+
+        // the event is opened by the push
+        client.signals.clear();
+        let res = client.call(push_read_card_request(&api_token, 8001234, "reader")).await.expect("push read card");
+        assert_eq!(res, RpcValue::from(1));
+        let last_id_chng: Vec<_> = client.signals.iter()
+            .filter(|sig| sig.method() == Some("lastIdChng"))
+            .map(|sig| (sig.shv_path().unwrap_or_default().to_string(), sig.param().cloned().unwrap_or_else(RpcValue::null)))
+            .collect();
+        assert_eq!(last_id_chng, [(format!("eventctl/{event_id}/qxChangesFeed"), RpcValue::from(1))]);
+        assert_eq!(client.call(push_read_card_request(&api_token, 8005678, "reader")).await.unwrap(), RpcValue::from(2));
+
+        // invalid token or param is refused
+        assert_error_contains(client.call(push_read_card_request("invalid", 1, "reader")).await, "API token not found");
+        assert!(client.call(request("eventctl", "pushReadCard", &format!(r#"{{"api_token":"{api_token}"}}"#), "reader", AccessLevel::Write)).await.is_err());
+        assert!(client.call(request("eventctl", "pushReadCard", &format!(r#"["{api_token}",{{"cardNumber":1}}]"#), "reader", AccessLevel::Write)).await.is_err());
+
+        // QuickEvent reads the feed
+        let call = async |client: &mut TestClient, method: &str, param: &str| {
+            client.call(with_api_token(qxchanges_feed_request(event_id, method, param, "qe", AccessLevel::Read), &api_token)).await
+        };
+        assert_eq!(call(&mut client, "lastId", "").await.unwrap(), RpcValue::from(2));
+        assert_eq!(call(&mut client, "count", "").await.unwrap(), RpcValue::from(2));
+        let records = call(&mut client, "read", "[0,10]").await.unwrap();
+        let records = records.as_list();
+        assert_eq!(records.len(), 2);
+        let record = records[0].as_map();
+        assert_eq!(record["id"], RpcValue::from(1));
+        assert_eq!(record["user_id"].as_str(), "reader");
+        assert!(record["stage_id"].is_null());
+        assert_eq!(record["data_type"].as_str(), "ReadCard");
+        assert_eq!(record["data"], RpcValue::from_cpon(read_card_cpon(8001234)).unwrap());
+        assert!(record["created"].to_cpon().starts_with("d\""), "{}", record["created"].to_cpon());
+        assert_eq!(records[1].as_map()["data"].as_map()["cardNumber"], RpcValue::from(8005678));
+        assert_eq!(call(&mut client, "trim", "1").await.unwrap(), RpcValue::from(1));
+        assert_eq!(call(&mut client, "count", "").await.unwrap(), RpcValue::from(1));
+
+        // only the owner or the API token holder can read the feed
+        for user in ["eve@example.com", "reader"] {
+            assert_permission_denied(client.call(qxchanges_feed_request(event_id, "read", "[0,10]", user, AccessLevel::Read)).await);
+        }
+        client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.expect("owner");
     });
 }

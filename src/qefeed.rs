@@ -1,10 +1,15 @@
 //! QuickEvent feed database of an event, `<data_dir>/<event_id>/qefeed.sqlite`.
 //!
-//! In Replica DB mode the master event DB is in QuickEvent, which can be unreachable at the moment
-//! a late entry is made. Late entry updates are stored in the `lateentries` table instead, and
-//! QuickEvent picks them up through the `eventctl/<id>/lateEntries` node, see [`FeedOp`].
-//! Updates left in the feed when the event is switched to Master DB mode are applied to the
-//! local master DB by qxeventd itself, see [`crate::eventctlnode::replay_queued_late_entries`].
+//! Changes waiting for QuickEvent are stored in the `qxchanges` table, similar to the event DB
+//! `qxchanges`, the `data_type` column tells the kind of the change and `data` holds its JSON data,
+//! see [`QxChangeData`]. QuickEvent picks them up through the `eventctl/<id>/qxChangesFeed` node,
+//! see [`FeedOp`].
+//!
+//! - `LateEntry`: In Replica DB mode the master event DB is in QuickEvent, which can be unreachable
+//!   at the moment a late entry is made, the late entry update is queued instead. Updates left in
+//!   the feed when the event is switched to Master DB mode are applied to the local master DB by
+//!   qxeventd itself, see [`crate::eventctlnode::replay_queued_late_entries`].
+//! - `ReadCard`: card readouts pushed by `eventctl:pushReadCard` (e.g. by a mobile SI reader).
 //!
 //! The table is a record log, like a file it can only be appended. Record IDs are increasing and
 //! never reused. The last ID is the ID of the last record ever appended, it is not the number
@@ -26,7 +31,7 @@ use shvrpc::metamethod::{AccessLevel, Flags, MetaMethod};
 use crate::qxchange::LateEntry;
 use crate::rpctype::RpcTypeStr;
 
-pub const LATE_ENTRIES_TABLE: &str = "lateentries";
+pub const QXCHANGES_TABLE: &str = "qxchanges";
 
 const MIGRATION_ARRAY: &[M] = &[
     M::up(
@@ -39,25 +44,131 @@ const MIGRATION_ARRAY: &[M] = &[
             late_entry TEXT
         )",
     ),
+    // late entries are moved to the generic qxchanges table, record IDs and the last ID are kept
+    M::up(
+        "CREATE TABLE qxchanges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created TEXT NOT NULL,
+            user_id TEXT,
+            stage_id INTEGER,
+            change_id INTEGER,
+            data_type TEXT NOT NULL,
+            data TEXT
+        );
+        INSERT INTO qxchanges (id, created, user_id, stage_id, change_id, data_type, data)
+            SELECT id, created, user_id, stage_id, change_id, 'LateEntry', late_entry FROM lateentries ORDER BY id;
+        DELETE FROM sqlite_sequence WHERE name = 'qxchanges';
+        INSERT INTO sqlite_sequence (name, seq) SELECT 'qxchanges', seq FROM sqlite_sequence WHERE name = 'lateentries';
+        DROP TABLE lateentries;",
+    ),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_ARRAY);
 
 /// Maximal number of records returned by one read.
 pub const MAX_READ_RECORDS: i64 = 1000;
 
-/// Late entry update waiting for QuickEvent, the `updateLateEntry` params with its author.
+/// SI card punch, mirrors the Kotlin `SiPunch` of the card readers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RpcTypeStr)]
-pub(crate) struct LateEntryUpdate {
+pub struct SiPunch {
+    pub code: i64,
+    /// epoch millis
+    pub time: i64,
+}
+
+/// SI card readout, mirrors the Kotlin `ReadCard` of the card readers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RpcTypeStr)]
+pub struct ReadCard {
+    #[serde(rename = "cardNumber")]
+    pub card_number: i64,
+    #[serde(rename = "checkTime")]
+    pub check_time: i64,
+    #[serde(rename = "startTime")]
+    pub start_time: i64,
+    #[serde(rename = "finishTime")]
+    pub finish_time: i64,
+    pub punches: Vec<SiPunch>,
+}
+
+pub const DATA_TYPE_LATE_ENTRY: &str = "LateEntry";
+pub const DATA_TYPE_READ_CARD: &str = "ReadCard";
+
+/// Typed `data_type` and `data` of a feed record, it is serialized as the bare `data`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum QxChangeData {
+    /// Late entry update, `None` drops the late entry `change_id`.
+    LateEntry(Option<LateEntry>),
+    ReadCard(ReadCard),
+}
+
+impl RpcTypeStr for QxChangeData {
+    const RPC_TYPE_STR: &'static str = const_format::concatcp!(LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|n");
+}
+
+impl QxChangeData {
+    fn data_type(&self) -> &'static str {
+        match self {
+            Self::LateEntry(_) => DATA_TYPE_LATE_ENTRY,
+            Self::ReadCard(_) => DATA_TYPE_READ_CARD,
+        }
+    }
+
+    /// `data` column JSON, `None` for NULL.
+    fn to_json(&self) -> anyhow::Result<Option<String>> {
+        Ok(match self {
+            Self::LateEntry(late_entry) => late_entry.as_ref().map(serde_json::to_string).transpose()?,
+            Self::ReadCard(card) => Some(serde_json::to_string(card)?),
+        })
+    }
+
+    fn from_columns(data_type: &str, data: Option<&str>) -> anyhow::Result<Self> {
+        Ok(match (data_type, data) {
+            (DATA_TYPE_LATE_ENTRY, data) => Self::LateEntry(data.map(serde_json::from_str).transpose()?),
+            (DATA_TYPE_READ_CARD, Some(data)) => Self::ReadCard(serde_json::from_str(data)?),
+            (data_type, data) => bail!("Unsupported data type {data_type:?} with data {data:?}"),
+        })
+    }
+}
+
+/// Change waiting for QuickEvent.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct QxChangeUpdate {
     /// Record ID, it is ignored on append.
+    pub id: i64,
+    pub created: DateTime<FixedOffset>,
+    /// Author of a late entry update, pusher of a read card if known.
+    pub user_id: Option<String>,
+    pub stage_id: Option<i64>,
+    /// `qxchanges` ID of the late entry being changed, `None` for a new one.
+    pub change_id: Option<i64>,
+    pub data: QxChangeData,
+}
+
+/// Feed record as it is returned by the `read` method, the `data_type` and `data` columns like in the event DB `qxchanges`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RpcTypeStr)]
+pub(crate) struct QxChangeFeedRecord {
     pub id: i64,
     #[serde(with = "crate::rpctype::chrono_datetime")]
     pub created: DateTime<FixedOffset>,
-    pub user_id: String,
-    pub stage_id: i64,
-    /// `qxchanges` ID of the late entry being changed, `None` for a new one.
+    pub user_id: Option<String>,
+    pub stage_id: Option<i64>,
     pub change_id: Option<i64>,
-    /// `None` drops the late entry `change_id`.
-    pub late_entry: Option<LateEntry>,
+    pub data_type: String,
+    pub data: QxChangeData,
+}
+
+impl From<QxChangeUpdate> for QxChangeFeedRecord {
+    fn from(update: QxChangeUpdate) -> Self {
+        Self {
+            id: update.id,
+            created: update.created,
+            user_id: update.user_id,
+            stage_id: update.stage_id,
+            change_id: update.change_id,
+            data_type: update.data.data_type().to_string(),
+            data: update.data,
+        }
+    }
 }
 
 /// Opens the feed DB, it is created if it does not exist.
@@ -77,15 +188,15 @@ pub async fn open_qefeed_db(db_file: &str) -> anyhow::Result<Pool> {
 }
 
 /// Appends the update, its `id` is ignored, returns the ID of the appended record.
-pub async fn append_late_entry_update(db: &Pool, update: &LateEntryUpdate) -> anyhow::Result<i64> {
-    let late_entry = update.late_entry.as_ref().map(serde_json::to_string).transpose()?;
+pub(crate) async fn append(db: &Pool, update: &QxChangeUpdate) -> anyhow::Result<i64> {
+    let (data_type, data) = (update.data.data_type(), update.data.to_json()?);
     let created = update.created.to_rfc3339();
     let user_id = update.user_id.clone();
     let (stage_id, change_id) = (update.stage_id, update.change_id);
     let id = db.conn(move |conn| {
         conn.query_row(
-            "INSERT INTO lateentries (created, user_id, stage_id, change_id, late_entry) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
-            params![created, user_id, stage_id, change_id, late_entry],
+            "INSERT INTO qxchanges (created, user_id, stage_id, change_id, data_type, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+            params![created, user_id, stage_id, change_id, data_type, data],
             |row| row.get(0),
         )
     }).await?;
@@ -93,54 +204,64 @@ pub async fn append_late_entry_update(db: &Pool, update: &LateEntryUpdate) -> an
 }
 
 /// ID of the last record ever appended, 0 if there is none.
-pub async fn late_entries_last_id(db: &Pool) -> anyhow::Result<i64> {
+pub async fn last_id(db: &Pool) -> anyhow::Result<i64> {
     let size = db.conn(|conn| {
-        conn.query_row("SELECT seq FROM sqlite_sequence WHERE name = ?1", [LATE_ENTRIES_TABLE], |row| row.get::<_, i64>(0)).optional()
+        conn.query_row("SELECT seq FROM sqlite_sequence WHERE name = ?1", [QXCHANGES_TABLE], |row| row.get::<_, i64>(0)).optional()
     }).await?;
     Ok(size.unwrap_or(0))
 }
 
 /// Number of records available for reading, trimmed records are not counted.
-pub async fn late_entries_count(db: &Pool) -> anyhow::Result<i64> {
-    let count = db.conn(|conn| conn.query_row("SELECT COUNT(*) FROM lateentries", [], |row| row.get(0))).await?;
+pub async fn count(db: &Pool) -> anyhow::Result<i64> {
+    let count = db.conn(|conn| conn.query_row("SELECT COUNT(*) FROM qxchanges", [], |row| row.get(0))).await?;
     Ok(count)
-}
-
-/// Up to `count` records with ID greater than `ids_above`, at most [`MAX_READ_RECORDS`].
-/// Trimmed records are skipped.
-pub async fn read_late_entry_updates(db: &Pool, ids_above: i64, count: i64) -> anyhow::Result<Vec<LateEntryUpdate>> {
-    let count = count.min(MAX_READ_RECORDS);
-    let rows = db.conn(move |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, created, user_id, stage_id, change_id, late_entry FROM lateentries WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-        stmt.query_map([ids_above, count], |row| Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-            row.get::<_, Option<String>>(5)?,
-        )))?.collect::<Result<Vec<_>, _>>()
-    }).await?;
-    rows.into_iter()
-        .map(|(id, created, user_id, stage_id, change_id, late_entry)| Ok(LateEntryUpdate {
-            id,
-            created: DateTime::parse_from_rfc3339(&created)
-                .map_err(|err| anyhow!("Late entry update {id} has invalid created time {created:?}: {err}"))?,
-            user_id,
-            stage_id,
-            change_id,
-            late_entry: late_entry.as_deref().map(serde_json::from_str).transpose()
-                .map_err(|err| anyhow!("Late entry update {id} has invalid late entry: {err}"))?,
-        }))
-        .collect()
 }
 
 /// Removes records with ID not greater than `up_to_id`, returns the number of removed records.
 /// The last ID is not changed, IDs of removed records are not reused.
-pub async fn trim_late_entry_updates(db: &Pool, up_to_id: i64) -> anyhow::Result<i64> {
-    let removed = db.conn(move |conn| conn.execute("DELETE FROM lateentries WHERE id <= ?1", [up_to_id])).await?;
+pub async fn trim(db: &Pool, up_to_id: i64) -> anyhow::Result<i64> {
+    let removed = db.conn(move |conn| conn.execute("DELETE FROM qxchanges WHERE id <= ?1", [up_to_id])).await?;
     Ok(removed as i64)
+}
+
+/// Removes the record `id`, returns whether it existed.
+pub async fn remove(db: &Pool, id: i64) -> anyhow::Result<bool> {
+    let removed = db.conn(move |conn| conn.execute("DELETE FROM qxchanges WHERE id = ?1", [id])).await?;
+    Ok(removed > 0)
+}
+
+/// Up to `count` records with ID greater than `ids_above`, at most [`MAX_READ_RECORDS`],
+/// optionally of `data_type` only. Trimmed records are skipped.
+pub(crate) async fn read(db: &Pool, ids_above: i64, count: i64, data_type: Option<&'static str>) -> anyhow::Result<Vec<QxChangeUpdate>> {
+    let count = count.min(MAX_READ_RECORDS);
+    let rows = db.conn(move |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, created, user_id, stage_id, change_id, data_type, data FROM qxchanges
+                WHERE id > ?1 AND (?3 IS NULL OR data_type = ?3) ORDER BY id LIMIT ?2")?;
+        stmt.query_map(params![ids_above, count, data_type], |row| Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        )))?.collect::<Result<Vec<_>, _>>()
+    }).await?;
+    rows.into_iter()
+        .map(|(id, created, user_id, stage_id, change_id, data_type, data)| {
+            Ok(QxChangeUpdate {
+                id,
+                created: DateTime::parse_from_rfc3339(&created)
+                    .map_err(|err| anyhow!("Feed record {id} has invalid created time {created:?}: {err}"))?,
+                user_id,
+                stage_id,
+                change_id,
+                data: QxChangeData::from_columns(&data_type, data.as_deref())
+                    .map_err(|err| anyhow!("Feed record {id} has invalid {data_type} data: {err}"))?,
+            })
+        })
+        .collect()
 }
 
 pub const METH_LAST_ID: &str = "lastId";
@@ -162,7 +283,7 @@ pub const META_FEED_COUNT: MetaMethod = MetaMethod::new_static(
 );
 pub const META_FEED_READ: MetaMethod = MetaMethod::new_static(
     METH_READ, Flags::LargeResultHint.union(Flags::UserIDRequired), AccessLevel::Service, READ_PARAM,
-    const_format::concatcp!("[", LateEntryUpdate::RPC_TYPE_STR, "]"), &[], "",
+    const_format::concatcp!("[", QxChangeFeedRecord::RPC_TYPE_STR, "]"), &[], "",
 );
 pub const META_FEED_TRIM: MetaMethod = MetaMethod::new_static(
     METH_TRIM, Flags::UserIDRequired, AccessLevel::Service, TRIM_PARAM, "i", &[], "",
@@ -209,16 +330,25 @@ fn non_negative(name: &str, value: &RpcValue) -> anyhow::Result<i64> {
 mod tests {
     use super::*;
     use crate::qxchange::LateEntryKind;
+    use crate::rpcvalueext::RpcValueExt;
 
-    fn update(change_id: Option<i64>, late_entry: Option<LateEntry>) -> LateEntryUpdate {
-        LateEntryUpdate {
+    fn created() -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339("2026-11-30T10:00:00+01:00").unwrap()
+    }
+
+    fn late_entry_update(change_id: Option<i64>, late_entry: Option<LateEntry>) -> QxChangeUpdate {
+        QxChangeUpdate {
             id: 0,
-            created: DateTime::parse_from_rfc3339("2026-11-30T10:00:00+01:00").unwrap(),
-            user_id: "eve@example.com".into(),
-            stage_id: 2,
+            created: created(),
+            user_id: Some("eve@example.com".into()),
+            stage_id: Some(2),
             change_id,
-            late_entry,
+            data: QxChangeData::LateEntry(late_entry),
         }
+    }
+
+    fn read_card_update(card_number: i64) -> QxChangeUpdate {
+        QxChangeUpdate { id: 0, created: created(), user_id: None, stage_id: None, change_id: None, data: QxChangeData::ReadCard(read_card(card_number)) }
     }
 
     fn new_entry(class_id: i64) -> LateEntry {
@@ -233,42 +363,93 @@ mod tests {
         }
     }
 
+    fn read_card(card_number: i64) -> ReadCard {
+        ReadCard {
+            card_number,
+            check_time: 1,
+            start_time: 2,
+            finish_time: 3,
+            punches: vec![SiPunch { code: 31, time: 1_764_493_200_000 }, SiPunch { code: 32, time: 1_764_493_260_000 }],
+        }
+    }
+
     #[test]
     fn append_read_and_trim() {
         smol::block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let db = open_qefeed_db(&dir.path().join("1/qefeed.sqlite").to_string_lossy()).await.unwrap();
-            assert_eq!(late_entries_last_id(&db).await.unwrap(), 0);
-            assert_eq!(late_entries_count(&db).await.unwrap(), 0);
-            assert!(read_late_entry_updates(&db, 0, 10).await.unwrap().is_empty());
+            assert_eq!(last_id(&db).await.unwrap(), 0);
+            assert_eq!(count(&db).await.unwrap(), 0);
+            assert!(read(&db, 0, 10, None).await.unwrap().is_empty());
 
-            let updates = [update(None, Some(new_entry(5))), update(Some(7), Some(new_entry(5))), update(Some(7), None)];
+            let updates = [
+                late_entry_update(None, Some(new_entry(5))),
+                read_card_update(8001234),
+                late_entry_update(Some(7), Some(new_entry(5))),
+                late_entry_update(Some(7), None),
+            ];
             for (ix, update) in updates.iter().enumerate() {
-                assert_eq!(append_late_entry_update(&db, update).await.unwrap(), ix as i64 + 1);
+                assert_eq!(append(&db, update).await.unwrap(), ix as i64 + 1);
             }
-            assert_eq!(late_entries_last_id(&db).await.unwrap(), 3);
-            assert_eq!(late_entries_count(&db).await.unwrap(), 3);
+            assert_eq!(last_id(&db).await.unwrap(), 4);
+            assert_eq!(count(&db).await.unwrap(), 4);
 
-            let read = read_late_entry_updates(&db, 0, 10).await.unwrap();
-            let expected: Vec<_> = updates.iter().enumerate().map(|(ix, u)| LateEntryUpdate { id: ix as i64 + 1, ..u.clone() }).collect();
-            assert_eq!(read, expected);
-            assert_eq!(read_late_entry_updates(&db, 1, 1).await.unwrap(), expected[1..2]);
-            assert!(read_late_entry_updates(&db, 3, 10).await.unwrap().is_empty());
+            let read_all = read(&db, 0, 10, None).await.unwrap();
+            let expected: Vec<_> = updates.iter().enumerate().map(|(ix, u)| QxChangeUpdate { id: ix as i64 + 1, ..u.clone() }).collect();
+            assert_eq!(read_all, expected);
+            assert_eq!(read(&db, 1, 1, None).await.unwrap(), expected[1..2]);
+            assert!(read(&db, 4, 10, None).await.unwrap().is_empty());
+            let late_entries = read(&db, 0, 10, Some(DATA_TYPE_LATE_ENTRY)).await.unwrap();
+            assert_eq!(late_entries.iter().map(|u| u.id).collect::<Vec<_>>(), [1, 3, 4]);
+
+            // a single record can be removed, other records stay
+            assert!(remove(&db, 3).await.unwrap());
+            assert!(!remove(&db, 3).await.unwrap());
+            assert_eq!(read(&db, 0, 10, None).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [1, 2, 4]);
 
             // trimmed records are gone, but the last ID and IDs stay
-            assert_eq!(trim_late_entry_updates(&db, 2).await.unwrap(), 2);
-            assert_eq!(late_entries_count(&db).await.unwrap(), 1);
-            assert_eq!(read_late_entry_updates(&db, 0, 10).await.unwrap(), expected[2..]);
-            assert_eq!(trim_late_entry_updates(&db, 3).await.unwrap(), 1);
-            assert_eq!(late_entries_last_id(&db).await.unwrap(), 3);
-            assert_eq!(late_entries_count(&db).await.unwrap(), 0);
-            assert_eq!(append_late_entry_update(&db, &updates[0]).await.unwrap(), 4);
+            assert_eq!(trim(&db, 2).await.unwrap(), 2);
+            assert_eq!(count(&db).await.unwrap(), 1);
+            assert_eq!(read(&db, 0, 10, None).await.unwrap(), expected[3..]);
+            assert_eq!(trim(&db, 4).await.unwrap(), 1);
+            assert_eq!(last_id(&db).await.unwrap(), 4);
+            assert_eq!(count(&db).await.unwrap(), 0);
+            assert_eq!(append(&db, &updates[0]).await.unwrap(), 5);
             db.close().await.unwrap();
 
-            // migration of an existing DB keeps the records
+            // reopened DB keeps the records
             let db = open_qefeed_db(&dir.path().join("1/qefeed.sqlite").to_string_lossy()).await.unwrap();
-            assert_eq!(late_entries_last_id(&db).await.unwrap(), 4);
-            assert_eq!(read_late_entry_updates(&db, 0, 10).await.unwrap().len(), 1);
+            assert_eq!(last_id(&db).await.unwrap(), 5);
+            assert_eq!(read(&db, 0, 10, None).await.unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn late_entries_are_migrated_to_qxchanges() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("qefeed.sqlite");
+            {
+                let mut conn = async_sqlite::rusqlite::Connection::open(&file).unwrap();
+                Migrations::from_slice(&MIGRATION_ARRAY[..1]).to_latest(&mut conn).unwrap();
+                let late_entry = serde_json::to_string(&new_entry(5)).unwrap();
+                for (change_id, late_entry) in [(None, Some(&late_entry)), (Some(7), Some(&late_entry)), (Some(7), None), (None, Some(&late_entry))] {
+                    conn.execute(
+                        "INSERT INTO lateentries (created, user_id, stage_id, change_id, late_entry) VALUES (?1, 'eve@example.com', 2, ?2, ?3)",
+                        params![created().to_rfc3339(), change_id, late_entry],
+                    ).unwrap();
+                }
+                // the last records were consumed, their IDs must not be reused
+                conn.execute("DELETE FROM lateentries WHERE id IN (1, 4)", []).unwrap();
+            }
+            let db = open_qefeed_db(&file.to_string_lossy()).await.unwrap();
+            assert_eq!(last_id(&db).await.unwrap(), 4);
+            let expected = [
+                QxChangeUpdate { id: 2, ..late_entry_update(Some(7), Some(new_entry(5))) },
+                QxChangeUpdate { id: 3, ..late_entry_update(Some(7), None) },
+            ];
+            assert_eq!(read(&db, 0, 10, None).await.unwrap(), expected);
+            assert_eq!(append(&db, &read_card_update(1)).await.unwrap(), 5);
         });
     }
 
@@ -290,6 +471,23 @@ mod tests {
 
     #[test]
     fn rpc_type() {
-        assert!(LateEntryUpdate::RPC_TYPE_STR.starts_with("{i:id,t:created,s:user_id,i:stage_id,i|n:change_id,{"), "{}", LateEntryUpdate::RPC_TYPE_STR);
+        assert_eq!(ReadCard::RPC_TYPE_STR, "{i:cardNumber,i:checkTime,i:startTime,i:finishTime,[{i:code,i:time}]:punches}");
+        assert_eq!(read_card(1).to_rpcvalue().to_cpon(), r#"{"cardNumber":1,"checkTime":1,"finishTime":3,"punches":[{"code":31,"time":1764493200000},{"code":32,"time":1764493260000}],"startTime":2}"#);
+        assert_eq!(
+            QxChangeFeedRecord::RPC_TYPE_STR,
+            const_format::concatcp!("{i:id,t:created,s|n:user_id,i|n:stage_id,i|n:change_id,s:data_type,", LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|n:data}"),
+        );
+        let record = QxChangeFeedRecord::from(QxChangeUpdate { id: 1, ..read_card_update(1) }).to_rpcvalue();
+        assert_eq!(record.as_map()["data_type"].as_str(), DATA_TYPE_READ_CARD);
+        assert_eq!(record.as_map()["data"], read_card(1).to_rpcvalue());
+        let record = QxChangeFeedRecord::from(late_entry_update(Some(7), None)).to_rpcvalue();
+        assert_eq!(record.as_map()["data_type"].as_str(), DATA_TYPE_LATE_ENTRY);
+        assert!(record.as_map()["data"].is_null());
+    }
+
+    #[test]
+    fn unknown_data_type_is_an_error() {
+        assert!(QxChangeData::from_columns("Foo", None).is_err());
+        assert!(QxChangeData::from_columns(DATA_TYPE_READ_CARD, None).is_err());
     }
 }
