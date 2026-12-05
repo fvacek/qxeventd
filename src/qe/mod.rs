@@ -49,17 +49,10 @@ impl EventConfig {
     /// Missing or invalid values are replaced by defaults.
     pub(crate) async fn load(sql_api: &(impl QxSqlApi + ?Sized)) -> anyhow::Result<Self> {
         let result = sql_api.query("SELECT id, CAST(cvalue AS TEXT) AS cvalue FROM config WHERE id IS NOT NULL", None).await?;
-        let config = result.rows.iter()
-            .filter_map(|row| {
-                let key = row.first()?.as_str()?;
-                let value = row.get(1).and_then(DbValue::as_str).unwrap_or_default();
-                Some((key, value.trim()))
-            })
-            .collect::<HashMap<_, _>>();
+        let config = config_values(&result.rows);
         let string = |key: &str| config.get(key).map(|v| v.to_string()).unwrap_or_default();
-        let int = |key: &str| config.get(key).and_then(|v| v.parse::<usize>().ok());
 
-        let stage_count = int(KEY_STAGE_COUNT).unwrap_or(1);
+        let (stage_count, current_stage) = stages_from(&config);
         let stages = (1..=stage_count)
             .map(|stage| StageConfig {
                 start_date_time: config.get(stage_start_date_time_key(stage).as_str())
@@ -72,7 +65,7 @@ impl EventConfig {
             place: string(KEY_PLACE),
             country: string(KEY_COUNTRY),
             stage_count,
-            current_stage: int(KEY_CURRENT_STAGE).unwrap_or(1),
+            current_stage,
             date: config.get(KEY_DATE).and_then(|v| normalize_date(v)).unwrap_or_default(),
             time: config.get(KEY_TIME).and_then(|v| normalize_time(v)).unwrap_or_default(),
             director: string(KEY_DIRECTOR),
@@ -81,18 +74,34 @@ impl EventConfig {
         })
     }
 
-    pub(crate) fn stage_count(&self) -> usize {
-        self.stage_count
-    }
-
-    /// The stage being run, its and earlier stages' entries cannot be changed anymore.
-    pub(crate) fn current_stage(&self) -> usize {
-        self.current_stage
+    /// Loads just `(stage_count, current_stage)`, with the same defaults as [`EventConfig::load`].
+    /// Entries of stages before the current one, the stage being run, cannot be changed anymore.
+    pub(crate) async fn load_stages(sql_api: &(impl QxSqlApi + ?Sized)) -> anyhow::Result<(usize, usize)> {
+        let query = format!("SELECT id, CAST(cvalue AS TEXT) AS cvalue FROM config WHERE id IN ('{KEY_STAGE_COUNT}', '{KEY_CURRENT_STAGE}')");
+        let result = sql_api.query(&query, None).await?;
+        Ok(stages_from(&config_values(&result.rows)))
     }
 
     fn stage(&self, stage: usize) -> Option<&StageConfig> {
         stage.checked_sub(1).and_then(|ix| self.stages.get(ix))
     }
+}
+
+/// `config` table `(id, cvalue)` rows as a map of trimmed values.
+fn config_values(rows: &[Vec<DbValue>]) -> HashMap<&str, &str> {
+    rows.iter()
+        .filter_map(|row| {
+            let key = row.first()?.as_str()?;
+            let value = row.get(1).and_then(DbValue::as_str).unwrap_or_default();
+            Some((key, value.trim()))
+        })
+        .collect()
+}
+
+/// `(stage_count, current_stage)` from config values, both default to 1 if missing or invalid.
+fn stages_from(config: &HashMap<&str, &str>) -> (usize, usize) {
+    let int = |key: &str| config.get(key).and_then(|v| v.parse::<usize>().ok());
+    (int(KEY_STAGE_COUNT).unwrap_or(1), int(KEY_CURRENT_STAGE).unwrap_or(1))
 }
 
 /// `YYYY-MM-DD` date, `None` if invalid.

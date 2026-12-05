@@ -913,8 +913,8 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, card: Rea
     match State::event_db_mode(app_state, event_id).await.map_err(anyhow_to_rpc_error)? {
         EventDbMode::Master => {
             let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
-            let config = EventConfig::load(&qxsql).await.map_err(anyhow_to_rpc_error)?;
-            let id = qxsql.create_record_with_recchng("cards", &read_card_record(&card, config.current_stage() as i64), None).await
+            let (_, current_stage) = EventConfig::load_stages(&qxsql).await.map_err(anyhow_to_rpc_error)?;
+            let id = qxsql.create_record_with_recchng("cards", &read_card_record(&card, current_stage as i64), None).await
                 .map_err(anyhow_to_rpc_error)?;
             shvproto::to_rpcvalue(&id).map_err(|err| str_to_rpc_error(&err.to_string()))
         }
@@ -1102,13 +1102,13 @@ async fn check_late_entry_change(qxsql: &LocalEventSqlApi, params: &LateEntryPar
         params.stage_id
     };
 
-    let config = EventConfig::load(qxsql).await.map_err(anyhow_to_rpc_error)?;
-    let stage_exists = usize::try_from(stage).is_ok_and(|stage| (1..=config.stage_count()).contains(&stage));
+    let (stage_count, current_stage) = EventConfig::load_stages(qxsql).await.map_err(anyhow_to_rpc_error)?;
+    let stage_exists = usize::try_from(stage).is_ok_and(|stage| (1..=stage_count).contains(&stage));
     if !stage_exists {
         return Err(str_to_rpc_error(&format!("Stage {stage} does not exist")));
     }
-    if usize::try_from(stage).is_ok_and(|stage| stage < config.current_stage()) {
-        return Err(str_to_rpc_error(&format!("Late entries of stage {stage} cannot be changed, stage {} is running", config.current_stage())));
+    if usize::try_from(stage).is_ok_and(|stage| stage < current_stage) {
+        return Err(str_to_rpc_error(&format!("Late entries of stage {stage} cannot be changed, stage {current_stage} is running")));
     }
     Ok(())
 }
