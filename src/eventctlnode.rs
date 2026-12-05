@@ -66,26 +66,10 @@ struct ApiTokenParam {
     api_token: String,
 }
 
-/// `[api_token, ReadCard]`
+#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
 struct PushReadCardParam {
     api_token: String,
     card: ReadCard,
-}
-
-impl PushReadCardParam {
-    const RPC_TYPE_STR: &str = const_format::concatcp!("[s:api_token,", ReadCard::RPC_TYPE_STR, ":card]");
-
-    fn try_from_rpcvalue(value: &RpcValue) -> anyhow::Result<Self> {
-        let [api_token, card] = value.as_list().as_slice() else {
-            anyhow::bail!("Invalid pushReadCard param, [api_token, ReadCard] expected, got: {}", value.to_cpon());
-        };
-        if !api_token.is_string() {
-            anyhow::bail!("Invalid pushReadCard api_token, string expected, got: {}", api_token.to_cpon());
-        }
-        let card = ReadCard::try_from_rpcvalue(card)?;
-        card.validate()?;
-        Ok(Self { api_token: api_token.as_str().to_string(), card })
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
@@ -501,7 +485,8 @@ pub(crate) async fn request_handler(
                             }).map_err(anyhow_to_rpc_error)
                         }),
                         METH_PUSH_READ_CARD => {
-                            let p = match PushReadCardParam::try_from_rpcvalue(rq.param().unwrap_or_default()) {
+                            let p = match PushReadCardParam::try_from_rpcvalue(rq.param().unwrap_or_default())
+                                .and_then(|p| p.card.validate().map(|_| p)) {
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };

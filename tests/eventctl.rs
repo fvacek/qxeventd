@@ -1999,7 +1999,7 @@ fn read_card_cpon(card_number: i64) -> String {
 }
 
 fn push_read_card_request(api_token: &str, card_number: i64, user: &str) -> RpcMessage {
-    request("eventctl", "pushReadCard", &format!(r#"["{api_token}",{}]"#, read_card_cpon(card_number)), user, AccessLevel::Write)
+    request("eventctl", "pushReadCard", &format!(r#"{{"api_token":"{api_token}","card":{}}}"#, read_card_cpon(card_number)), user, AccessLevel::Write)
 }
 
 #[test]
@@ -2027,8 +2027,8 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
         // invalid token or param is refused
         assert_error_contains(client.call(push_read_card_request("invalid", 1, "reader")).await, "API token not found");
         assert!(client.call(request("eventctl", "pushReadCard", &format!(r#"{{"api_token":"{api_token}"}}"#), "reader", AccessLevel::Write)).await.is_err());
-        assert!(client.call(request("eventctl", "pushReadCard", &format!(r#"["{api_token}",{{"cardNumber":1}}]"#), "reader", AccessLevel::Write)).await.is_err());
-        let late_time = format!(r#"["{api_token}",{{"cardNumber":1,"finishTime":86400000,"punches":[]}}]"#);
+        assert!(client.call(request("eventctl", "pushReadCard", &format!(r#"{{"api_token":"{api_token}","card":{{"cardNumber":1}}}}"#), "reader", AccessLevel::Write)).await.is_err());
+        let late_time = format!(r#"{{"api_token":"{api_token}","card":{{"cardNumber":1,"finishTime":86400000,"punches":[]}}}}"#);
         assert_error_contains(client.call(request("eventctl", "pushReadCard", &late_time, "reader", AccessLevel::Write)).await, "finishTime");
 
         // QuickEvent reads the feed
