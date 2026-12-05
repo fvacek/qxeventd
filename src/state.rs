@@ -410,8 +410,10 @@ impl State {
         result
     }
 
-    pub async fn api_token_to_event_id(&self, api_token: &str) -> anyhow::Result<EventId> {
-        let qxsql = LocalDbSqlApi::new_without_recchng(self.db_pool.clone());
+    /// The app state lock is not held during the query.
+    pub async fn api_token_to_event_id(app_state: &SharedAppState, api_token: &str) -> anyhow::Result<EventId> {
+        let db_pool = app_state.read().await.db_pool.clone();
+        let qxsql = LocalDbSqlApi::new_without_recchng(db_pool);
         let result = qxsql
             .query("SELECT id FROM events WHERE api_token = :api_token", Some(&record_from_slice(&[("api_token", api_token.into())])))
             .await?;

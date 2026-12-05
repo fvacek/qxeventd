@@ -423,7 +423,7 @@ pub(crate) async fn request_handler(
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let event_id = app_state.read().await.api_token_to_event_id(&p.api_token).await
+                                let event_id = State::api_token_to_event_id(&app_state, &p.api_token).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 let mount_point = open_event(app_state, event_id, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)?;
@@ -460,7 +460,7 @@ pub(crate) async fn request_handler(
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let event_id = app_state.read().await.api_token_to_event_id(&p.api_token).await
+                                let event_id = State::api_token_to_event_id(&app_state, &p.api_token).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 if !matches!(caller_event_role(&rq, &app_state, event_id).await, Some(EventRole::Owner(_) | EventRole::Admin(_))) {
                                     return Err(permission_denied("Only the event owner or an admin can delete the event"));
@@ -491,7 +491,7 @@ pub(crate) async fn request_handler(
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let event_id = app_state.read().await.api_token_to_event_id(&p.api_token).await
+                                let event_id = State::api_token_to_event_id(&app_state, &p.api_token).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 open_event(app_state.clone(), event_id, client_cmd_tx.clone()).await
                                     .map_err(anyhow_to_rpc_error)?;
