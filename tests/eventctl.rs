@@ -1995,7 +1995,7 @@ fn update_run_and_competitor_only_by_organizer_in_writable_mode() {
 }
 
 fn read_card_cpon(card_number: i64) -> String {
-    format!(r#"{{"cardNumber":{card_number},"checkTime":36000,"startTime":36060,"finishTime":37000,"punches":[{{"code":31,"time":1764493200000}},{{"code":32,"time":1764493260000}}]}}"#)
+    format!(r#"{{"cardNumber":{card_number},"checkTime":null,"startTime":36060000,"finishTime":37000999,"punches":[{{"code":31,"time":36100250}},{{"code":32,"time":36200000}}]}}"#)
 }
 
 fn push_read_card_request(api_token: &str, card_number: i64, user: &str) -> RpcMessage {
@@ -2003,14 +2003,17 @@ fn push_read_card_request(api_token: &str, card_number: i64, user: &str) -> RpcM
 }
 
 #[test]
-fn push_read_card_is_queued_in_qxchanges_feed() {
+fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
-        let (event_id, api_token) = create_event(&mut client, "fanda").await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        let api_token = read_event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["api_token"].as_str().to_string();
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         let res = client.call(request("eventctl", "dir", "", "fanda", AccessLevel::Browse)).await.unwrap();
         assert!(res.to_cpon().contains(r#""pushReadCard""#), "{}", res.to_cpon());
 
         // the event is opened by the push
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
         client.signals.clear();
         let res = client.call(push_read_card_request(&api_token, 8001234, "reader")).await.expect("push read card");
         assert_eq!(res, RpcValue::from(1));
@@ -2025,6 +2028,8 @@ fn push_read_card_is_queued_in_qxchanges_feed() {
         assert_error_contains(client.call(push_read_card_request("invalid", 1, "reader")).await, "API token not found");
         assert!(client.call(request("eventctl", "pushReadCard", &format!(r#"{{"api_token":"{api_token}"}}"#), "reader", AccessLevel::Write)).await.is_err());
         assert!(client.call(request("eventctl", "pushReadCard", &format!(r#"["{api_token}",{{"cardNumber":1}}]"#), "reader", AccessLevel::Write)).await.is_err());
+        let late_time = format!(r#"["{api_token}",{{"cardNumber":1,"finishTime":86400000,"punches":[]}}]"#);
+        assert_error_contains(client.call(request("eventctl", "pushReadCard", &late_time, "reader", AccessLevel::Write)).await, "finishTime");
 
         // QuickEvent reads the feed
         let call = async |client: &mut TestClient, method: &str, param: &str| {
@@ -2051,5 +2056,34 @@ fn push_read_card_is_queued_in_qxchanges_feed() {
             assert_permission_denied(client.call(qxchanges_feed_request(event_id, "read", "[0,10]", user, AccessLevel::Read)).await);
         }
         client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.expect("owner");
+        assert_eq!(query_rows(&mut client, event_id, "SELECT count(*) FROM cards").await[0].as_list()[0], RpcValue::from(0));
+    });
+}
+
+#[test]
+fn push_read_card_in_master_mode_is_written_to_event_db() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        let api_token = read_event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["api_token"].as_str().to_string();
+        client.signals.clear();
+
+        let card_id = client.call(push_read_card_request(&api_token, 8001234, "reader")).await.expect("push read card").as_int();
+        let rows = query_rows(&mut client, event_id, &format!(
+            "SELECT runId, stageId, stationNumber, siId, checkTime, startTime, finishTime, punches FROM cards WHERE id = {card_id}")).await;
+        assert_eq!(rows.len(), 1);
+        // the card is written like QuickEvent does it, to the current stage, times in seconds, no time is 0xEEEE,
+        // the punch is [code, seconds, msec]
+        assert_eq!(rows[0].to_cpon(), r#"[null,2,0,8001234,61166,36060,37000,"[[31,36100,250],[32,36200,0]]"]"#);
+        assert!(client.signals.iter().any(|sig| sig.method() == Some("recchng")), "{:?}", client.signals);
+        assert!(!client.signals.iter().any(|sig| sig.method() == Some("lastIdChng")), "{:?}", client.signals);
+
+        // nothing is queued
+        let feed = client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(feed, RpcValue::from(0));
+
+        // cards cannot be pushed to a read only event DB
+        set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
+        assert_error_contains(client.call(push_read_card_request(&api_token, 8001234, "reader")).await, "ReadOnly DB mode");
     });
 }

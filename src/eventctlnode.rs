@@ -82,7 +82,9 @@ impl PushReadCardParam {
         if !api_token.is_string() {
             anyhow::bail!("Invalid pushReadCard api_token, string expected, got: {}", api_token.to_cpon());
         }
-        Ok(Self { api_token: api_token.as_str().to_string(), card: ReadCard::try_from_rpcvalue(card)? })
+        let card = ReadCard::try_from_rpcvalue(card)?;
+        card.validate()?;
+        Ok(Self { api_token: api_token.as_str().to_string(), card })
     }
 }
 
@@ -387,8 +389,9 @@ pub(crate) async fn request_handler(
                     METH_EVENT_DATA, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
-                    // the API token authorizes the push, the card readout is queued in the event qxChangesFeed for QuickEvent,
-                    // returns the feed record ID
+                    // the API token authorizes the push, in Master DB mode the card is written to the event DB cards table
+                    // and the cards ID is returned, in Replica DB mode it is queued in the qxChangesFeed for QuickEvent
+                    // and the feed record ID is returned
                     METH_PUSH_READ_CARD, Flags::None, AccessLevel::Write, PushReadCardParam::RPC_TYPE_STR, "i", &[], "",
                 ),
             ];
@@ -507,19 +510,8 @@ pub(crate) async fn request_handler(
                                     .map_err(anyhow_to_rpc_error)?;
                                 open_event(app_state.clone(), event_id, client_cmd_tx.clone()).await
                                     .map_err(anyhow_to_rpc_error)?;
-                                let update = QxChangeUpdate {
-                                    id: 0,
-                                    created: chrono::Utc::now().fixed_offset(),
-                                    user_id: sanitize_user_id(&rq).map(str::to_string),
-                                    stage_id: None,
-                                    change_id: None,
-                                    data: QxChangeData::ReadCard(p.card),
-                                };
-                                let event = State::opened_event(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
-                                let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
-                                let id = qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?;
-                                emit_feed_last_id_chng(&client_cmd_tx, event_id, id);
-                                Ok(RpcValue::from(id))
+                                let user_id = sanitize_user_id(&rq).map(str::to_string);
+                                push_read_card(&app_state, event_id, p.card, user_id, &client_cmd_tx).await
                             })
                         },
                         _ => err_unresolved_request(),
@@ -929,6 +921,57 @@ struct LateEntryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issuer: Option<String>,
 }
+/// Writes the card readout to the master event DB in Master DB mode, returns the `cards` ID.
+/// The master DB is in QuickEvent in Replica DB mode, the card is queued in the qxChangesFeed then,
+/// the feed record ID is returned.
+async fn push_read_card(app_state: &SharedAppState, event_id: EventId, card: ReadCard, user_id: Option<String>, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
+    match State::event_db_mode(app_state, event_id).await.map_err(anyhow_to_rpc_error)? {
+        EventDbMode::Master => {
+            let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
+            let config = EventConfig::load(&qxsql).await.map_err(anyhow_to_rpc_error)?;
+            let id = qxsql.create_record_with_recchng("cards", &read_card_record(&card, config.current_stage() as i64), None).await
+                .map_err(anyhow_to_rpc_error)?;
+            shvproto::to_rpcvalue(&id).map_err(|err| str_to_rpc_error(&err.to_string()))
+        }
+        EventDbMode::Replica => {
+            let update = QxChangeUpdate {
+                id: 0,
+                created: chrono::Utc::now().fixed_offset(),
+                user_id,
+                stage_id: None,
+                change_id: None,
+                data: QxChangeData::ReadCard(card),
+            };
+            let event = State::opened_event(app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+            let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
+            let id = qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?;
+            emit_feed_last_id_chng(client_cmd_tx, event_id, id);
+            Ok(RpcValue::from(id))
+        }
+        db_mode => Err(str_to_rpc_error(&format!("Read cards cannot be pushed in {db_mode:?} DB mode"))),
+    }
+}
+
+/// QuickEvent SI time of a card without the time.
+const NO_SI_TIME: i64 = 0xEEEE;
+
+/// `cards` table record of the card readout of `stage_id`, like QuickEvent CardReaderPlugin::saveCardToSql() makes it.
+/// The card is not assigned to a run. QuickEvent stores card times in seconds, `0xEEEE` if there is none,
+/// a punch as `[code, seconds, msec]`.
+fn read_card_record(card: &ReadCard, stage_id: i64) -> qxsql::Record {
+    let si_time = |time_ms: Option<i64>| time_ms.map_or(NO_SI_TIME, |ms| ms / 1000);
+    let punches = card.punches.iter().map(|punch| [punch.code, punch.time / 1000, punch.time % 1000]).collect::<Vec<_>>();
+    record_from_slice(&[
+        ("stageId", stage_id.into()),
+        ("stationNumber", 0.into()),
+        ("siId", card.card_number.into()),
+        ("checkTime", si_time(card.check_time).into()),
+        ("startTime", si_time(card.start_time).into()),
+        ("finishTime", si_time(card.finish_time).into()),
+        ("punches", serde_json::to_string(&punches).unwrap_or_default().into()),
+    ])
+}
+
 /// Appends the late entry update to the event qxChangesFeed and emits its new last ID.
 /// Returns the ID of the appended record for a new late entry, `true` for a change of an existing one.
 async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId, params: LateEntryParams, user_id: String, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
