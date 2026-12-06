@@ -90,7 +90,7 @@ fn eventctl_ls_and_dir() {
 }
 
 #[test]
-fn create_event_and_read_record_by_owner_only() {
+fn create_event_and_read_api_token_by_owner_only() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (event_id, api_token) = create_event(&mut client, "fanda").await;
@@ -98,19 +98,24 @@ fn create_event_and_read_record_by_owner_only() {
         assert_eq!(api_token.len(), 10);
 
         // owner with Read access is escalated to Service
-        let res = client.call(request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await
-            .expect("owner can read event record");
-        assert_eq!(res.as_map()["api_token"].as_str(), api_token);
+        let res = read_api_token(&mut client, event_id, "fanda").await.expect("owner can read API token");
+        assert_eq!(res.as_str(), api_token);
 
         // stranger with Read access is not
-        assert_permission_denied(client.call(request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read)).await);
+        assert_permission_denied(read_api_token(&mut client, event_id, "eve").await);
 
         // stranger with valid api token is
-        let rq = request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
+        let rq = request("eventctl", "apiToken", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
         let mut meta = rq.meta().clone();
         meta.insert(QX_API_TOKEN, api_token.as_str().into());
         let rq = RpcMessage::from_meta(meta).with_param(rq.param().cloned());
-        client.call(rq).await.expect("api token holder can read event record");
+        client.call(rq).await.expect("api token holder can read API token");
+
+        // a stranger with Read access can read the event record, it does not contain the API token
+        let res = event_record(&mut client, event_id, "eve").await.expect("stranger can read event record");
+        assert_eq!(res.as_map()["id"].as_int(), event_id);
+        assert_eq!(res.as_map()["owner"].as_str(), "fanda");
+        assert!(!res.as_map().contains_key("api_token"), "{res}");
     });
 }
 
@@ -118,23 +123,27 @@ async fn update_event_record(client: &mut TestClient, event_id: i64, change: &st
     client.call(request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{change}}}"#), user, AccessLevel::Read)).await
 }
 
-async fn read_event_record(client: &mut TestClient, event_id: i64, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), user, AccessLevel::Read)).await
+async fn event_record(client: &mut TestClient, event_id: i64, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
+    client.call(request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), user, AccessLevel::Read)).await
+}
+
+async fn read_api_token(client: &mut TestClient, event_id: i64, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
+    client.call(request("eventctl", "apiToken", &format!(r#"{{"event_id":{event_id}}}"#), user, AccessLevel::Read)).await
 }
 
 const MEMBERS: &str = r#"{"members":{"olga":"Organizer"}}"#;
 
 #[test]
-fn organizer_member_cannot_read_event_record() {
+fn organizer_member_cannot_read_api_token() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (event_id, api_token) = create_event(&mut client, "fanda").await;
         update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.expect("owner sets members");
 
-        assert_permission_denied(read_event_record(&mut client, event_id, "olga").await);
-        let rq = request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
-        let res = client.call(with_api_token(rq, &api_token)).await.expect("API token holder reads event record");
-        assert_eq!(res.as_map()["api_token"].as_str(), api_token);
+        assert_permission_denied(read_api_token(&mut client, event_id, "olga").await);
+        let rq = request("eventctl", "apiToken", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
+        let res = client.call(with_api_token(rq, &api_token)).await.expect("API token holder reads API token");
+        assert_eq!(res.as_str(), api_token);
     });
 }
 
@@ -157,13 +166,13 @@ fn only_owner_can_edit_event() {
         // neither is one with invalid api token, the method is not even resolved then
         client.call(with_api_token(set_db_mode("eve"), "invalid")).await.expect_err("invalid api token cannot set DB mode");
 
-        let res = read_event_record(&mut client, event_id, "fanda").await.unwrap();
+        let res = event_record(&mut client, event_id, "fanda").await.unwrap();
         assert_eq!(res.as_map()["name"].as_str(), "Cup");
         assert_eq!(res.as_map()["db_mode"].as_str(), "Archived");
 
         // the API token holder (QuickEvent) can change the DB mode
         client.call(with_api_token(set_db_mode("qe"), &api_token)).await.expect("API token holder sets DB mode");
-        let res = read_event_record(&mut client, event_id, "fanda").await.unwrap();
+        let res = event_record(&mut client, event_id, "fanda").await.unwrap();
         assert_eq!(res.as_map()["db_mode"].as_str(), "ReadOnly");
 
         // admin can edit
@@ -836,7 +845,7 @@ fn push_db_commit_updates_event_record() {
         push_db_call(&mut client, event_id, "write", chunk(0, &compress(&db_image))).await.unwrap();
         push_db_call(&mut client, event_id, "commit", sha1_of(&db_image)).await.unwrap();
 
-        let res = client.call(request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        let res = client.call(request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
         let record = res.as_map();
         assert_eq!(record["name"].as_str(), "Pushed event");
         assert_eq!(record["stage_count"].as_int(), 3);
@@ -856,7 +865,7 @@ fn push_db_commit_updates_event_record() {
         push_db_call(&mut client, event_id, "truncate", cpon("0")).await.unwrap();
         push_db_call(&mut client, event_id, "write", chunk(0, &compress(&db_image))).await.unwrap();
         push_db_call(&mut client, event_id, "commit", sha1_of(&db_image)).await.unwrap();
-        let res = client.call(request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        let res = client.call(request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
         assert_eq!(res.as_map()["name"].as_str(), "Renamed");
         assert_eq!(res.as_map()["stage_count"].as_int(), 3);
         // date and time are synced independently
@@ -887,7 +896,7 @@ fn push_db_commit_updates_event_record_from_quickevent_config() {
         push_db_call(&mut client, event_id, "write", chunk(0, &compress(&db_image))).await.unwrap();
         push_db_call(&mut client, event_id, "commit", sha1_of(&db_image)).await.unwrap();
 
-        let res = client.call(request("eventctl", "readEventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        let res = client.call(request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
         let record = res.as_map();
         assert_eq!(record["name"].as_str(), "QE event");
         assert_eq!(record["stage_count"].as_int(), 4);
@@ -1119,7 +1128,7 @@ fn event_stays_open_without_remote_db() {
         let event_id_param = format!(r#"{{"event_id":{event_id}}}"#);
         client.call(request("eventctl", "openEvent", &event_id_param, "fanda", AccessLevel::Read)).await.unwrap();
         // let the failed remote DB ping be answered and processed
-        client.call(request("eventctl", "eventData", &event_id_param, "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request("eventctl", "eventRecord", &event_id_param, "fanda", AccessLevel::Read)).await.unwrap();
         smol::Timer::after(std::time::Duration::from_millis(100)).await;
 
         let path = format!("eventctl/{event_id}/sql");
@@ -1159,6 +1168,58 @@ fn take_mount_requests(client: &mut TestClient) -> Vec<String> {
         .filter(|rq| rq.shv_path() == Some(".broker/access/mounts") && rq.method() == Some("setValue"))
         .map(|rq| rq.param().map(RpcValue::to_cpon).unwrap_or_default())
         .collect()
+}
+
+/// `eventRecordChng` signals of the event collected by the client, the collected signals are cleared
+fn take_event_record_chng_signals(client: &mut TestClient, event_id: i64) -> Vec<RpcValue> {
+    std::mem::take(&mut client.signals).into_iter()
+        .filter(|sig| sig.method() == Some("eventRecordChng"))
+        .inspect(|sig| assert!(sig.shv_path().unwrap_or_default().ends_with("eventctl"), "{sig}"))
+        .inspect(|sig| assert_eq!(sig.source(), Some("eventRecord"), "{sig}"))
+        .map(|sig| sig.param().cloned().unwrap_or_else(RpcValue::null))
+        .inspect(|param| assert_eq!(param.as_map()["id"].as_int(), event_id, "{param}"))
+        .collect()
+}
+
+#[test]
+fn event_record_change_emits_event_record_chng() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _) = create_event(&mut client, "fanda").await;
+        client.signals.clear();
+
+        update_event_record(&mut client, event_id, &format!(r#"{{"name":"Cup","config":{MEMBERS}}}"#), "fanda").await.expect("owner sets members");
+        let signals = take_event_record_chng_signals(&mut client, event_id);
+        assert_eq!(signals.len(), 1);
+        // the param is the eventRecord result, it does not expose the API token
+        let record = client.call(request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read)).await.unwrap();
+        assert_eq!(signals[0], record);
+        assert_eq!(record.as_map()["name"].as_str(), "Cup");
+        assert!(!record.as_map().contains_key("api_token"), "{record}");
+
+        // a refused change does not emit it
+        assert_permission_denied(update_event_record(&mut client, event_id, r#"{"name":"Spring Cup"}"#, "eve").await);
+        assert!(take_event_record_chng_signals(&mut client, event_id).is_empty());
+
+        // DB mode is a part of the event data
+        update_event_record(&mut client, event_id, r#"{"db_mode":"Master"}"#, "fanda").await.expect("owner sets DB mode");
+        let signals = take_event_record_chng_signals(&mut client, event_id);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].as_map()["db_mode"].as_str(), "Master");
+        set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.expect("owner sets DB mode");
+        assert_eq!(take_event_record_chng_signals(&mut client, event_id).len(), 1);
+
+        // a record and DB mode change emits it once
+        update_event_record(&mut client, event_id, r#"{"name":"Autumn Cup","db_mode":"Master"}"#, "fanda").await.expect("owner edits event");
+        let signals = take_event_record_chng_signals(&mut client, event_id);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].as_map()["name"].as_str(), "Autumn Cup");
+        assert_eq!(signals[0].as_map()["db_mode"].as_str(), "Master");
+
+        // nothing changed, nothing emitted
+        update_event_record(&mut client, event_id, r#"{"db_mode":"Master"}"#, "fanda").await.expect("owner sets the same DB mode");
+        assert!(take_event_record_chng_signals(&mut client, event_id).is_empty());
+    });
 }
 
 /// `eventDbModeChng` signal params collected by the client, the collected signals are cleared
@@ -1572,7 +1633,7 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
-        let api_token = read_event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["api_token"].as_str().to_string();
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap().as_str().to_string();
         // a late entry replicated from the master DB
         let existing_id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap().as_int();
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
@@ -1680,7 +1741,7 @@ fn late_entries_queued_in_replica_mode_are_applied_in_master_mode() {
         update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
         update_late_entry(&mut client, event_id, &change_entry(2, existing_id, 5), "olga").await.unwrap();
         // a read card is queued among the late entries
-        let api_token = read_event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["api_token"].as_str().to_string();
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap().as_str().to_string();
         assert_eq!(client.call(push_read_card_request(&api_token, 8001234, "reader")).await.unwrap(), RpcValue::from(3));
         update_late_entry(&mut client, event_id, &new_entry(2, 7), "eve@example.com").await.unwrap();
         // queued updates were authorized, they are applied as they are
@@ -2007,7 +2068,7 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
-        let api_token = read_event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["api_token"].as_str().to_string();
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap().as_str().to_string();
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         let res = client.call(request("eventctl", "dir", "", "fanda", AccessLevel::Browse)).await.unwrap();
         assert!(res.to_cpon().contains(r#""pushReadCard""#), "{}", res.to_cpon());
@@ -2065,7 +2126,7 @@ fn push_read_card_in_master_mode_is_written_to_event_db() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
-        let api_token = read_event_record(&mut client, event_id, "fanda").await.unwrap().as_map()["api_token"].as_str().to_string();
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap().as_str().to_string();
         client.signals.clear();
 
         let card_id = client.call(push_read_card_request(&api_token, 8001234, "reader")).await.expect("push read card").as_int();

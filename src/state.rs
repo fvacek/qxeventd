@@ -24,7 +24,7 @@ use shvrpc::rpc::ShvRI;
 use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use smol::{lock::RwLock, channel};
 
-use crate::eventctlnode::{METH_EVENT_DB_MODE, METH_EVENT_IS_OPEN, replay_queued_late_entries};
+use crate::eventctlnode::{METH_EVENT_DB_MODE, METH_EVENT_RECORD, METH_EVENT_IS_OPEN, replay_queued_late_entries};
 use crate::localdbsqlapi::LocalDbSqlApi;
 use crate::eventdb::{import_event_db_file, migrate_event_db};
 use crate::eventsqlapi::LocalEventSqlApi;
@@ -45,7 +45,7 @@ pub(crate) struct State {
     pub open_events: BTreeMap<EventId, Arc<OpenEventCtl>>,
     /// Cache of event records, it has its own lock, so it can be used without
     /// the app state write lock, see [`State::event_record`].
-    pub event_records: Arc<smol::lock::Mutex<HashMap<EventId, Arc<RwLock<EventRecord>>>>>,
+    pub event_records: Arc<smol::lock::Mutex<HashMap<EventId, Arc<RwLock<EventRecordWithToken>>>>>,
     pub shutdown_sender: Option<channel::Sender<()>>,
 }
 
@@ -75,20 +75,21 @@ impl State {
             return Err(anyhow::anyhow!("Owner cannot be empty"));
         }
         let api_token = generate_api_token();
-        let event_record = EventRecord {
-            id: None,
+        let mut record = EventRecord {
+            // assigned by the DB, to_record() skips it
+            id: 0,
             db_mode: EventDbMode::Archived,
             name: String::new(),
             date: default_event_date(),
             time: default_event_time(),
             owner: owner.clone(),
-            api_token: api_token.clone(),
             stage_count: default_stage_count(),
             config: QxEventConfig::default(),
-        };
+        }.to_record();
+        record.insert("api_token".to_string(), api_token.clone().into());
         let db_pool = app_state.read().await.db_pool.clone();
         let qxsql = LocalDbSqlApi::new(db_pool, rpc_client.clone());
-        let event_id = qxsql.create_record_with_recchng("events", &event_record.to_record(), Some(owner)).await?;
+        let event_id = qxsql.create_record_with_recchng("events", &record, Some(owner)).await?;
         let event_id = event_id.as_int().ok_or_else(|| anyhow!("Created event has non-integer id: {event_id}"))?;
         info!("Created event {event_id}");
         Ok((event_id, api_token))
@@ -97,33 +98,36 @@ impl State {
     /// The app state lock is not held during the broker call.
     pub async fn update_event_record(app_state: &SharedAppState, event_id: EventId, mut record: EventRecordChange, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
         let db_pool = app_state.read().await.db_pool.clone();
-        let orig_event_record = load_event_record(&db_pool, event_id).await?;
-        let new_db_mode = record.db_mode.take();
-        // api_token is read-only, so it is not updated
-        record.api_token.take();
+        let orig_event_record = load_event_record_from_pool(&db_pool, event_id).await?;
+        let new_db_mode = record.db_mode.take().filter(|&db_mode| db_mode != orig_event_record.db_mode);
         let rec = record.to_record();
-        let mut updated = if rec.is_empty() {
+        let record_updated = if rec.is_empty() {
             false
         } else {
-            let qxsql = LocalDbSqlApi::new(db_pool, rpc_client.clone());
+            let qxsql = LocalDbSqlApi::new(db_pool.clone(), rpc_client.clone());
             let updated = qxsql.update_record_with_recchng("events", event_id.into(), &rec, None).await?;
             Self::forget_event_record(app_state, event_id).await;
             updated
         };
-        if let Some(new_db_mode) = new_db_mode && new_db_mode != orig_event_record.db_mode {
-            updated |= Self::set_event_db_mode(app_state, event_id, new_db_mode, rpc_client).await?;
+        let db_mode_updated = match new_db_mode {
+            Some(new_db_mode) => Self::set_event_db_mode(app_state, event_id, new_db_mode, rpc_client.clone()).await,
+            None => Ok(false),
+        };
+        // set_event_db_mode() emits eventRecordChng of an updated DB mode, so the record change is emitted once
+        if record_updated && !matches!(db_mode_updated, Ok(true)) {
+            emit_event_record_chng(&db_pool, &rpc_client, event_id).await;
         }
-        Ok(updated)
+        Ok(record_updated | db_mode_updated?)
     }
 
     pub async fn set_event_db_mode(app_state: &SharedAppState, event_id: EventId, db_mode: EventDbMode, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
         let db_pool = app_state.read().await.db_pool.clone();
-        let orig_event_record = load_event_record(&db_pool, event_id).await?;
+        let EventRecordWithToken { record: orig_event_record, api_token } = load_event_from_pool(&db_pool, event_id).await?;
 
         // Update the broker mount point first, so a broker failure leaves the DB untouched.
         // Replica mode needs the mount point, other modes must not have it.
         let mount_event_id = |mode: EventDbMode| (mode == EventDbMode::Replica).then_some(event_id);
-        Self::register_qe_mount_point_in_broker(mount_event_id(db_mode), &orig_event_record.api_token, rpc_client.clone()).await?;
+        Self::register_qe_mount_point_in_broker(mount_event_id(db_mode), &api_token, rpc_client.clone()).await?;
         if orig_event_record.db_mode == db_mode {
             // mount point re-synced, nothing to change in DB
             return Ok(false);
@@ -131,11 +135,12 @@ impl State {
 
         let mut record = Record::new();
         record.insert("db_mode".to_string(), db_mode.as_record_value().into());
-        let qxsql = LocalDbSqlApi::new(db_pool, rpc_client.clone());
+        let qxsql = LocalDbSqlApi::new(db_pool.clone(), rpc_client.clone());
         let result = qxsql.update_record_with_recchng("events", event_id.into(), &record, None).await;
         Self::forget_event_record(app_state, event_id).await;
         if matches!(result, Ok(true)) {
             emit_event_db_mode_chng(&rpc_client, event_id, db_mode);
+            emit_event_record_chng(&db_pool, &rpc_client, event_id).await;
             if orig_event_record.db_mode == EventDbMode::Replica && db_mode == EventDbMode::Master {
                 // A closed event replays them when it is opened.
                 let is_open = app_state.read().await.open_events.contains_key(&event_id);
@@ -146,7 +151,7 @@ impl State {
             return Ok(true);
         }
         // DB not updated, restore the mount point of the original mode.
-        if let Err(e) = Self::register_qe_mount_point_in_broker(mount_event_id(orig_event_record.db_mode), &orig_event_record.api_token, rpc_client).await {
+        if let Err(e) = Self::register_qe_mount_point_in_broker(mount_event_id(orig_event_record.db_mode), &api_token, rpc_client).await {
             error!("Event {event_id}: failed to restore broker mount point after db_mode update failure: {e}");
         }
         result
@@ -178,8 +183,8 @@ impl State {
         })
     }
 
-    /// Cached event record, only the cache lock is held during the DB read on cache miss.
-    pub async fn event_record(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<Arc<RwLock<EventRecord>>> {
+    /// Cached event record with its API token, only the cache lock is held during the DB read on cache miss.
+    pub async fn event_record(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<Arc<RwLock<EventRecordWithToken>>> {
         let (event_records, db_pool) = {
             let state = app_state.read().await;
             (state.event_records.clone(), state.db_pool.clone())
@@ -190,14 +195,20 @@ impl State {
         if let Some(record) = event_records.get(&event_id) {
             return Ok(record.clone());
         }
-        let record = Arc::new(RwLock::new(load_event_record(&db_pool, event_id).await?));
+        let record = Arc::new(RwLock::new(load_event_from_pool(&db_pool, event_id).await?));
         event_records.insert(event_id, record.clone());
         Ok(record)
     }
 
     pub async fn event_db_mode(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<EventDbMode> {
         let record = Self::event_record(app_state, event_id).await?;
-        Ok(record.read().await.db_mode)
+        Ok(record.read().await.record.db_mode)
+    }
+
+    /// The API token of the event, QuickEvent uses it to access the event.
+    pub async fn event_api_token(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<String> {
+        let record = Self::event_record(app_state, event_id).await?;
+        Ok(record.read().await.api_token.clone())
     }
 
     /// The event, if it is open. The app state lock is released when this returns, it must not be held
@@ -214,7 +225,7 @@ impl State {
     }
 
     pub async fn load_event_record(&self, event_id: EventId) -> anyhow::Result<EventRecord> {
-        load_event_record(&self.db_pool, event_id).await
+        load_event_record_from_pool(&self.db_pool, event_id).await
     }
 
     /// Install the zlib compressed database uploaded using the pushDb file node. The uploaded
@@ -372,11 +383,11 @@ impl State {
         log::info!("Deleting event {}", event_id);
         let db_pool = app_state.read().await.db_pool.clone();
         // Load the record before closing the event, so a missing record does not leave it half deleted.
-        let event_record = load_event_record(&db_pool, event_id).await?;
+        let event = load_event_from_pool(&db_pool, event_id).await?;
         // Remove the broker mount point before the DB row, a broker failure aborts the deletion,
         // so it can be retried. The removal is done regardless of db_mode, to clean up
         // a stale mount point left by a failed mount point restore in set_event_db_mode().
-        Self::register_qe_mount_point_in_broker(None, &event_record.api_token, rpc_client.clone()).await
+        Self::register_qe_mount_point_in_broker(None, &event.api_token, rpc_client.clone()).await
             .map_err(|e| anyhow!("Failed to remove mount point of event {event_id}: {e}"))?;
         Self::close_event(app_state, event_id, rpc_client.clone()).await?;
         let qxsql = LocalDbSqlApi::new(db_pool, rpc_client);
@@ -444,11 +455,15 @@ async fn close_event_db(db: &async_sqlite::Pool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn load_event_record(db_pool: &async_sqlite::Pool, event_id: EventId) -> anyhow::Result<EventRecord> {
+async fn load_event_from_pool(db_pool: &async_sqlite::Pool, event_id: EventId) -> anyhow::Result<EventRecordWithToken> {
     let qxsql = LocalDbSqlApi::new_without_recchng(db_pool.clone());
     let record = qxsql.read_record("events", event_id.into(), None).await?
         .ok_or_else(||anyhow!("Event id: {event_id} not found"))?;
-    EventRecord::from_record(&record)
+    EventRecordWithToken::from_record(&record)
+}
+
+async fn load_event_record_from_pool(db_pool: &async_sqlite::Pool, event_id: EventId) -> anyhow::Result<EventRecord> {
+    load_event_from_pool(db_pool, event_id).await.map(|event| event.record)
 }
 
 /// Close DB of an event already removed from open events and notify clients.
@@ -713,11 +728,9 @@ pub(crate) struct EventStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr, ToRecord, RecordChange)]
 #[record_change(rpc_type_str)]
 pub(crate) struct EventRecord {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default)]
     #[to_record(skip)]
     #[record_change(skip)]
-    pub id: Option<i64>,
+    pub id: EventId,
     pub name: String,
     /// Local date of the event start `YYYY-MM-DD`, `event.date` in the event DB config
     pub date: String,
@@ -726,9 +739,17 @@ pub(crate) struct EventRecord {
     #[serde(default = "default_stage_count")]
     pub stage_count: i64,
     pub owner: String,
-    pub api_token: String,
     pub config: QxEventConfig,
     pub db_mode: EventDbMode,
+}
+
+/// The event record with its API token, which is not a part of [`EventRecord`]. The token is created
+/// with the event and cannot be changed, only the owner or a user with Service access can read it
+/// by `eventctl:apiToken`.
+#[derive(Debug, Clone)]
+pub(crate) struct EventRecordWithToken {
+    pub record: EventRecord,
+    pub api_token: String,
 }
 
 fn default_stage_count() -> i64 { 1 }
@@ -765,22 +786,23 @@ impl EventListItem {
     }
 }
 
-impl EventRecord {
+impl EventRecordWithToken {
     fn from_record(record: &Record) -> anyhow::Result<Self> {
         let get_field = |name| record.get(name).ok_or_else(||anyhow!("Cannot get field '{}'.", name));
-        Ok(Self {
-            id: get_field("id")?.to_int(),
+        let record = EventRecord {
+            id: get_field("id")?.to_int().ok_or_else(|| anyhow!("Event id is not an integer"))?,
             name: get_field("name")?.as_str().unwrap_or_default().to_string(),
             date: string_field(get_field("date")?).unwrap_or_else(default_event_date),
             time: string_field(get_field("time")?).unwrap_or_else(default_event_time),
             stage_count: get_field("stage_count")?.to_int().unwrap_or(default_stage_count()),
             owner: get_field("owner")?.as_str().unwrap_or_default().to_string(),
             db_mode: EventDbMode::from_record_value(get_field("db_mode")?),
-            api_token: get_field("api_token")?.as_str().unwrap_or_default().to_string(),
             config: get_field("config")?.as_str()
                 .and_then(|config| serde_json::from_str(config).ok())
                 .unwrap_or_default(),
-        })
+        };
+        let api_token = get_field("api_token")?.as_str().unwrap_or_default().to_string();
+        Ok(Self { record, api_token })
     }
 }
 
@@ -913,6 +935,26 @@ fn emit_event_db_mode_chng(rpc_client: &ClientCommandSender, event_id: EventId, 
         .with_param(db_mode.to_rpcvalue());
     if let Err(err) = rpc_client.send_message(message) {
         error!("Failed to send {SIG_EVENT_DB_MODE_CHNG} signal for event {event_id}: {err}");
+    }
+}
+
+/// The `eventctl:eventRecord` result of an event has been changed, by `eventctl:updateEventRecord`
+/// or `eventctl/<event_id>:setEventDbMode`. The signal param is the new event record, its `id` tells
+/// which event it is.
+pub(crate) const SIG_EVENT_RECORD_CHNG: &str = "eventRecordChng";
+
+async fn emit_event_record_chng(db_pool: &async_sqlite::Pool, rpc_client: &ClientCommandSender, event_id: EventId) {
+    let record = match load_event_record_from_pool(db_pool, event_id).await {
+        Ok(record) => record,
+        Err(err) => {
+            error!("Failed to load event {event_id} record for {SIG_EVENT_RECORD_CHNG} signal: {err}");
+            return;
+        }
+    };
+    let message = RpcMessage::new_signal_with_source("eventctl", SIG_EVENT_RECORD_CHNG, METH_EVENT_RECORD)
+        .with_param(record.to_rpcvalue());
+    if let Err(err) = rpc_client.send_message(message) {
+        error!("Failed to send {SIG_EVENT_RECORD_CHNG} signal for event {event_id}: {err}");
     }
 }
 

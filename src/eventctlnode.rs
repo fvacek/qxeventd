@@ -22,7 +22,7 @@ use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, upd
 use crate::qe::EventConfig;
 use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, SiMillis, DATA_TYPE_LATE_ENTRY, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
-use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
+use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
 
 #[derive(Debug)]
@@ -103,6 +103,8 @@ pub const QX_API_TOKEN: &str = "qx_api_token";
 
 pub const METH_EVENT_DB_MODE: &str = "eventDbMode";
 pub const METH_EVENT_IS_OPEN: &str = "isOpen";
+pub const METH_EVENT_RECORD: &str = "eventRecord";
+pub const METH_EVENT_STATUS: &str = "status";
 
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
 pub struct UpdateEventRecordParams {
@@ -125,9 +127,9 @@ struct ListEventsResult {
 ///
 /// | Node                | Method                                                          | Owner, Admin | ApiTokenHolder | Organizer | LoggedInCompetitor   | Other   |
 /// |---------------------|-----------------------------------------------------------------|--------------|----------------|-----------|----------------------|---------|
-/// | `eventctl`          | `listEvents`, `eventData`, `openEvent`, `openEventApiKey`       | ✓            | ✓              | ✓         | ✓                    | ✓       |
+/// | `eventctl`          | `listEvents`, `eventRecord`, `openEvent`, `openEventApiKey`     | ✓            | ✓              | ✓         | ✓                    | ✓       |
 /// | `eventctl`          | `createEvent` (the caller becomes the owner)                    | Write        | Write          | Write     | Write                | Write   |
-/// | `eventctl`          | `readEventRecord`                                               | ✓            | ✓              | Service   | Service              | Service |
+/// | `eventctl`          | `apiToken`                                                      | ✓            | ✓              | Service   | Service              | Service |
 /// | `eventctl`          | `updateEventRecord`                                             | ✓            | Service        | Service   | Service              | Service |
 /// | `eventctl`          | `deleteEvent`                                                   | ✓            | ✗              | ✗         | ✗                    | ✗       |
 /// | `eventctl`          | `pushReadCard` (the API token in the param authorizes it)       | Write        | Write          | Write     | Write                | Write   |
@@ -192,7 +194,8 @@ pub(crate) async fn caller_event_role(rq: &RpcMessage, app_state: &SharedAppStat
         warn!("Invalid event id: {event_id}");
         return None;
     };
-    let event_record = event_record.read().await;
+    let event = event_record.read().await;
+    let event_record = &event.record;
 
     // 2. Identify the user and reject if banned, regardless of API token.
     let user_id = sanitize_user_id(rq);
@@ -204,7 +207,7 @@ pub(crate) async fn caller_event_role(rq: &RpcMessage, app_state: &SharedAppStat
 
     // 3. Validate the API token if supplied.
     let valid_api_token = match rq.meta().get(QX_API_TOKEN).map(|v| v.as_str()) {
-        Some(api_token) if api_token == event_record.api_token => true,
+        Some(api_token) if api_token == event.api_token => true,
         Some(_) => {
             warn!("API token does not match event_id: {event_id}");
             return None;
@@ -335,11 +338,10 @@ pub(crate) async fn request_handler(
             const METH_CREATE_EVENT: &str = "createEvent";
             const METH_OPEN_EVENT: &str = "openEvent";
             const METH_OPEN_EVENT_API_KEY: &str = "openEventApiKey";
-            const METH_READ_EVENT_RECORD: &str = "readEventRecord";
+            const METH_API_TOKEN: &str = "apiToken";
             const METH_UPDATE_EVENT_RECORD: &str = "updateEventRecord";
             const METH_DELETE_EVENT: &str = "deleteEvent";
             const METH_LIST_EVENTS: &str = "listEvents";
-            const METH_EVENT_DATA: &str = "eventData";
             const METH_PUSH_READ_CARD: &str = "pushReadCard";
             const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
                 META_METHOD_DIR,
@@ -355,9 +357,13 @@ pub(crate) async fn request_handler(
                     METH_OPEN_EVENT_API_KEY, Flags::None, AccessLevel::Read, ApiTokenParam::RPC_TYPE_STR, OpenEventResult::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
-                    // user with Service access, user_id == event_owner or the API token holder (QuickEvent) can read event records
-                    // read event record is privileged operation, because it exposes api_key
-                    METH_READ_EVENT_RECORD, Flags::UserIDRequired, AccessLevel::Service, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR, &[], "",
+                    // eventRecordChng is emitted on this node with the changed record, its id tells which event it is
+                    METH_EVENT_RECORD, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR,
+                    &[(SIG_EVENT_RECORD_CHNG, Some(EventRecord::RPC_TYPE_STR))], "",
+                ),
+                MetaMethod::new_static(
+                    // user with Service access, user_id == event_owner or the API token holder (QuickEvent) can read the API token
+                    METH_API_TOKEN, Flags::UserIDRequired, AccessLevel::Service, EventIdParam::RPC_TYPE_STR, String::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
                     // only user_id == event_owner or a user with Service access can update event records
@@ -368,9 +374,6 @@ pub(crate) async fn request_handler(
                 ),
                 MetaMethod::new_static(
                     METH_LIST_EVENTS, Flags::None, AccessLevel::Read, "n", ListEventsResult::RPC_TYPE_STR, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_EVENT_DATA, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR, &[], "",
                 ),
                 MetaMethod::new_static(
                     // the API token authorizes the push, in Master DB mode the card is written to the event DB cards table
@@ -430,16 +433,22 @@ pub(crate) async fn request_handler(
                                 Ok(OpenEventResult { event_id, mount_point }.to_rpcvalue())
                             })
                         },
-                        METH_READ_EVENT_RECORD => {
+                        METH_EVENT_RECORD => m.resolve(EVENTCTL_ROOT_METHODS, async move || {
+                            let p = EventIdParam::try_from_rpcvalue(rq.param().unwrap_or_default())
+                                .map_err(anyhow_to_rpc_error)?;
+                            let res = app_state.read().await.load_event_record(p.event_id).await;
+                            res.map(|record| record.to_rpcvalue()).map_err(anyhow_to_rpc_error)
+                        }),
+                        METH_API_TOKEN => {
                             let p = match EventIdParam::try_from_rpcvalue(rq.param().unwrap_or_default()) {
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             let role = caller_event_role(&rq, &app_state, p.event_id).await;
                             m.resolve(owner_or_api_token_method_rights(method, EVENTCTL_ROOT_METHODS, role), async move || {
-                                let res = app_state.read().await.load_event_record(p.event_id).await
+                                let api_token = State::event_api_token(&app_state, p.event_id).await
                                     .map_err(anyhow_to_rpc_error)?;
-                                Ok(res.to_rpcvalue())
+                                Ok(RpcValue::from(api_token))
                             })
                         },
                         METH_UPDATE_EVENT_RECORD => {
@@ -475,15 +484,6 @@ pub(crate) async fn request_handler(
                                 .map_err(anyhow_to_rpc_error)?;
                             Ok(ListEventsResult { events }.to_rpcvalue())
                         }),
-                        METH_EVENT_DATA => m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                            let p = EventIdParam::try_from_rpcvalue(rq.param().unwrap_or_default())
-                                .map_err(anyhow_to_rpc_error)?;
-                            let res = app_state.read().await.load_event_record(p.event_id).await;
-                            res.map(|mut rec| {
-                                rec.api_token = "".into();
-                                rec.to_rpcvalue()
-                            }).map_err(anyhow_to_rpc_error)
-                        }),
                         METH_PUSH_READ_CARD => {
                             let p = match PushReadCardParam::try_from_rpcvalue(rq.param().unwrap_or_default())
                                 .and_then(|p| p.card.validate().map(|_| p)) {
@@ -505,7 +505,6 @@ pub(crate) async fn request_handler(
             }
         }
         EventCtlNode::Event(event_id) => {
-            const METH_EVENT_STATUS: &str = "status";
             const METH_EVENT_UPDATE_LATE_ENTRY: &str = "updateLateEntry";
             const METH_EVENT_UPDATE_RUN: &str = "updateRun";
             const METH_EVENT_TRANSACTION_BATCH: &str = "transactionBatch";
@@ -1131,7 +1130,8 @@ mod tests {
 
         assert_eq!(params.event_id, 2);
         assert_eq!(params.change.stage_count, Some(3));
-        assert_eq!(params.change.api_token.as_deref(), Some("gubosinori"));
+        // the API token cannot be changed, it is not a part of the change
+        assert!(!params.change.to_record().contains_key("api_token"));
         let config = params.change.config.unwrap();
         assert!(matches!(config.members.get("member@example.com"), Some(Role::Organizer)));
     }
@@ -1155,23 +1155,22 @@ mod tests {
     fn event_record_rpc_types() {
         assert_eq!(
             EventRecord::RPC_TYPE_STR,
-            "{i|n:id,s:name,s:date,s:time,i:stage_count,s:owner,s:api_token,{{s[Organizer,Banned]}:members}:config,s[Archived,ReadOnly,Master,Replica]:db_mode}"
+            "{i:id,s:name,s:date,s:time,i:stage_count,s:owner,{{s[Organizer,Banned]}:members}:config,s[Archived,ReadOnly,Master,Replica]:db_mode}"
         );
         assert_eq!(
             UpdateEventRecordParams::RPC_TYPE_STR,
-            "{i:event_id,{s|n:name,s|n:date,s|n:time,i|n:stage_count,s|n:owner,s|n:api_token,{{s[Organizer,Banned]}:members}|n:config,s[Archived,ReadOnly,Master,Replica]|n:db_mode}:change}"
+            "{i:event_id,{s|n:name,s|n:date,s|n:time,i|n:stage_count,s|n:owner,{{s[Organizer,Banned]}:members}|n:config,s[Archived,ReadOnly,Master,Replica]|n:db_mode}:change}"
         );
         assert_eq!(EventDbMode::RPC_TYPE_STR, "s[Archived,ReadOnly,Master,Replica]");
         assert_eq!(ListEventsResult::RPC_TYPE_STR, "[{i:id,s:name,i:stage_count,s:date,s:time,s:owner,s[Archived,ReadOnly,Master,Replica]:db_mode}]");
 
         let record = EventRecord {
-            id: Some(1),
+            id: 1,
             name: "ev".into(),
             date: "2026-10-31".into(),
             time: "10:00:00".into(),
             stage_count: 2,
             owner: "owner".into(),
-            api_token: "tok".into(),
             config: crate::qxeventconfig::QxEventConfig {
                 members: [("member".to_string(), Role::Organizer)].into(),
             },
