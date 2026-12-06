@@ -300,7 +300,8 @@ pub const METH_TRIM: &str = "trim";
 pub const SIG_LAST_ID_CHNG: &str = "lastIdChng";
 
 pub const LAST_ID_RESULT: &str = "i(0,)";
-pub const READ_PARAM: &str = "[i(0,):idsAbove,i(0,):count]";
+pub const READ_PARAM: &str = "[i(0,):idsAbove,i(0,):count]|[i(0,):idsAbove]|n";
+pub const READ_DEFAULT_COUNT: i64 = 1000;
 pub const TRIM_PARAM: &str = "i(0,)";
 
 pub const META_FEED_LAST_ID: MetaMethod = MetaMethod::new_static(
@@ -340,10 +341,15 @@ impl FeedOp {
     }
 
     fn parse_read(param: &RpcValue) -> anyhow::Result<Self> {
-        let [ids_above, count] = param.as_list().as_slice() else {
-            bail!("Invalid {METH_READ} param, list of 2 items expected, got: {}", param.to_cpon());
+        if !param.is_list() {
+            return Ok(Self::Read { ids_above: 0, count: READ_DEFAULT_COUNT });
+        }
+        let (ids_above, count) = match param.as_list().as_slice() {
+            [ids_above] => (non_negative("read ids_above", ids_above)?, READ_DEFAULT_COUNT),
+            [ids_above, count] => (non_negative("read ids_above", ids_above)?, non_negative("read count", count)?),
+            _ => bail!("Invalid {METH_READ} param, list of 1 or 2 items expected, got: {}", param.to_cpon()),
         };
-        Ok(Self::Read { ids_above: non_negative("read ids_above", ids_above)?, count: non_negative("read count", count)? })
+        Ok(Self::Read { ids_above, count })
     }
 }
 
@@ -491,8 +497,10 @@ mod tests {
         assert_eq!(op(METH_LAST_ID, "").unwrap(), FeedOp::LastId);
         assert_eq!(op(METH_COUNT, "").unwrap(), FeedOp::Count);
         assert_eq!(op(METH_READ, "[1,2]").unwrap(), FeedOp::Read { ids_above: 1, count: 2 });
+        assert_eq!(op(METH_READ, "[1]").unwrap(), FeedOp::Read { ids_above: 1, count: READ_DEFAULT_COUNT });
+        assert_eq!(op(METH_READ, "").unwrap(), FeedOp::Read { ids_above: 0, count: READ_DEFAULT_COUNT });
         assert_eq!(op(METH_TRIM, "3").unwrap(), FeedOp::Trim { up_to_id: 3 });
-        for (method, param) in [(METH_READ, ""), (METH_READ, "[1]"), (METH_READ, "[-1,2]"), (METH_READ, "[1,-2]"), (METH_TRIM, ""), (METH_TRIM, "-1")] {
+        for (method, param) in [(METH_READ, "[]"), (METH_READ, "[1,2,3]"), (METH_READ, "[-1]"), (METH_READ, "[-1,2]"), (METH_READ, "[1,-2]"), (METH_TRIM, ""), (METH_TRIM, "-1")] {
             assert!(op(method, param).is_err(), "{method} {param}");
         }
         assert!(FeedOp::from_request("write", &RpcValue::null()).is_none());

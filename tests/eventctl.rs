@@ -2131,11 +2131,11 @@ fn push_read_card_in_master_mode_is_written_to_event_db() {
 
         let card_id = client.call(push_read_card_request(&api_token, 8001234, "reader")).await.expect("push read card").as_int();
         let rows = query_rows(&mut client, event_id, &format!(
-            "SELECT runId, stageId, stationNumber, siId, checkTime, startTime, finishTime, punches FROM cards WHERE id = {card_id}")).await;
+            "SELECT runId, stageId, stationNumber, siId, checkTime, startTime, finishTime, punches, data FROM cards WHERE id = {card_id}")).await;
         assert_eq!(rows.len(), 1);
         // the card is written like QuickEvent does it, to the current stage, times in seconds, no time is 0xEEEE,
-        // the punch is [code, seconds, msec]
-        assert_eq!(rows[0].to_cpon(), r#"[null,2,0,8001234,61166,36060,37000,"[[31,36100,250],[32,36200,0]]"]"#);
+        // the punch is [code, seconds, msec], the whole card is JSON in data
+        assert_eq!(rows[0].to_cpon(), r#"[null,2,0,8001234,61166,36060,37000,"[[31,36100,250],[32,36200,0]]","{\"cardNumber\":8001234,\"checkTime\":null,\"startTime\":36060000,\"finishTime\":37000999,\"punches\":[{\"code\":31,\"time\":36100250},{\"code\":32,\"time\":36200000}]}"]"#);
         assert!(client.signals.iter().any(|sig| sig.method() == Some("recchng")), "{:?}", client.signals);
         assert!(!client.signals.iter().any(|sig| sig.method() == Some("lastIdChng")), "{:?}", client.signals);
 

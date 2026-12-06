@@ -941,7 +941,7 @@ const NO_SI_TIME: i64 = 0xEEEE;
 
 /// `cards` table record of the card readout of `stage_id`, like QuickEvent CardReaderPlugin::saveCardToSql() makes it.
 /// The card is not assigned to a run. QuickEvent stores card times in seconds, `0xEEEE` if there is none,
-/// a punch as `[code, seconds, msec]`.
+/// a punch as `[code, seconds, msec]`. The whole card is stored as JSON in `data`.
 fn read_card_record(card: &ReadCard, stage_id: i64) -> qxsql::Record {
     let si_time = |time: Option<SiMillis>| time.map_or(NO_SI_TIME, |SiMillis(ms)| ms / 1000);
     let punches = card.punches.iter().map(|punch| [punch.code, punch.time.0 / 1000, punch.time.0 % 1000]).collect::<Vec<_>>();
@@ -953,6 +953,7 @@ fn read_card_record(card: &ReadCard, stage_id: i64) -> qxsql::Record {
         ("startTime", si_time(card.start_time).into()),
         ("finishTime", si_time(card.finish_time).into()),
         ("punches", serde_json::to_string(&punches).unwrap_or_default().into()),
+        ("data", serde_json::to_string(card).unwrap_or_default().into()),
     ])
 }
 
