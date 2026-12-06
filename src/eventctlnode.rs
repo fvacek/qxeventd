@@ -131,8 +131,8 @@ struct ListEventsResult {
 /// | `eventctl`          | `createEvent` (the caller becomes the owner)                    | Write        | Write          | Write     | Write                | Write   |
 /// | `eventctl`          | `apiToken`                                                      | ✓            | ✓              | Service   | Service              | Service |
 /// | `eventctl`          | `updateEventRecord`                                             | ✓            | Service        | Service   | Service              | Service |
-/// | `eventctl`          | `deleteEvent`                                                   | ✓            | ✗              | ✗         | ✗                    | ✗       |
-/// | `eventctl`          | `pushReadCard` (the API token in the param authorizes it)       | Write        | Write          | Write     | Write                | Write   |
+/// | `eventctl`          | `deleteEvent`                                                   | ✓            | ✗              | ✗        | ✗                    | ✗      |
+/// | `eventctl`          | `pushReadCard` (the API token in the param authorizes it)       | Read         | Read           | Read      | Read                 | Read    |
 /// | `eventctl/<id>`     | `status`, `isOpen`, `eventDbMode`                               | ✓            | ✓              | ✓         | ✓                    | ✓       |
 /// | `eventctl/<id>`     | `updateLateEntry`                                               | ✓            | ✓              | ✓         | ✓ ¹                  | ✗       |
 /// | `eventctl/<id>`     | `updateRun`, `updateCompetitor` (Master, Replica mode)          | ✓            | ✓              | ✓         | Write                | Write   |
@@ -379,7 +379,7 @@ pub(crate) async fn request_handler(
                     // the API token authorizes the push, in Master DB mode the card is written to the event DB cards table
                     // and the cards ID is returned, in Replica DB mode it is queued in the qxChangesFeed for QuickEvent
                     // and the feed record ID is returned
-                    METH_PUSH_READ_CARD, Flags::None, AccessLevel::Write, PushReadCardParam::RPC_TYPE_STR, "i", &[], "",
+                    METH_PUSH_READ_CARD, Flags::None, AccessLevel::Read, PushReadCardParam::RPC_TYPE_STR, "i", &[], "",
                 ),
             ];
 
