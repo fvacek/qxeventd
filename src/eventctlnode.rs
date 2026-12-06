@@ -20,7 +20,7 @@ use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
 use crate::qe::EventConfig;
-use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, DATA_TYPE_LATE_ENTRY, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
+use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, SiMillis, DATA_TYPE_LATE_ENTRY, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
@@ -944,8 +944,8 @@ const NO_SI_TIME: i64 = 0xEEEE;
 /// The card is not assigned to a run. QuickEvent stores card times in seconds, `0xEEEE` if there is none,
 /// a punch as `[code, seconds, msec]`.
 fn read_card_record(card: &ReadCard, stage_id: i64) -> qxsql::Record {
-    let si_time = |time_ms: Option<i64>| time_ms.map_or(NO_SI_TIME, |ms| ms / 1000);
-    let punches = card.punches.iter().map(|punch| [punch.code, punch.time / 1000, punch.time % 1000]).collect::<Vec<_>>();
+    let si_time = |time: Option<SiMillis>| time.map_or(NO_SI_TIME, |SiMillis(ms)| ms / 1000);
+    let punches = card.punches.iter().map(|punch| [punch.code, punch.time.0 / 1000, punch.time.0 % 1000]).collect::<Vec<_>>();
     record_from_slice(&[
         ("stageId", stage_id.into()),
         ("stationNumber", 0.into()),

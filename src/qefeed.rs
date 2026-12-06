@@ -67,12 +67,23 @@ const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_ARRAY);
 /// Maximal number of records returned by one read.
 pub const MAX_READ_RECORDS: i64 = 1000;
 
+/// Milliseconds since midnight, see [`MAX_DAY_TIME_MS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SiMillis(pub i64);
+impl SiMillis {
+    pub fn max_day_time() -> Self {
+        Self(MAX_DAY_TIME_MS)
+    }
+
+}
+
 /// SI card punch, mirrors the Kotlin `SiPunch` of the card readers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RpcTypeStr)]
 pub struct SiPunch {
     pub code: i64,
     /// Milliseconds since midnight, see [`MAX_DAY_TIME_MS`].
-    pub time: i64,
+    pub time: SiMillis,
 }
 
 /// Times of day are in milliseconds since midnight, up to 24 hours (exclusive).
@@ -85,11 +96,11 @@ pub struct ReadCard {
     #[serde(rename = "cardNumber")]
     pub card_number: i64,
     #[serde(rename = "checkTime", default)]
-    pub check_time: Option<i64>,
+    pub check_time: Option<SiMillis>,
     #[serde(rename = "startTime", default)]
-    pub start_time: Option<i64>,
+    pub start_time: Option<SiMillis>,
     #[serde(rename = "finishTime", default)]
-    pub finish_time: Option<i64>,
+    pub finish_time: Option<SiMillis>,
     pub punches: Vec<SiPunch>,
 }
 
@@ -99,8 +110,8 @@ impl ReadCard {
         let times = [("checkTime", self.check_time), ("startTime", self.start_time), ("finishTime", self.finish_time)].into_iter()
             .chain(self.punches.iter().map(|punch| ("punch time", Some(punch.time))));
         for (name, time) in times {
-            if let Some(time) = time && !(0..MAX_DAY_TIME_MS).contains(&time) {
-                bail!("Card {} {name} {time} is not in range 0 - {MAX_DAY_TIME_MS} msec", self.card_number);
+            if let Some(time) = time && time > SiMillis::max_day_time() {
+                bail!("Card {} {name} {} is not in range 0 - {} msec", self.card_number, time.0, MAX_DAY_TIME_MS);
             }
         }
         Ok(())
@@ -385,9 +396,9 @@ mod tests {
         ReadCard {
             card_number,
             check_time: None,
-            start_time: Some(36_000_000),
-            finish_time: Some(37_000_500),
-            punches: vec![SiPunch { code: 31, time: 36_100_250 }, SiPunch { code: 32, time: 36_200_000 }],
+            start_time: Some(SiMillis(36_000_000)),
+            finish_time: Some(SiMillis(37_000_500)),
+            punches: vec![SiPunch { code: 31, time: SiMillis(36_100_250) }, SiPunch { code: 32, time: SiMillis(36_200_000) }],
         }
     }
 
@@ -493,7 +504,7 @@ mod tests {
         assert_eq!(read_card(1).to_rpcvalue().to_cpon(), r#"{"cardNumber":1,"checkTime":null,"finishTime":37000500,"punches":[{"code":31,"time":36100250},{"code":32,"time":36200000}],"startTime":36000000}"#);
         // missing time is None
         let card = ReadCard::try_from_rpcvalue(&RpcValue::from_cpon(r#"{"cardNumber":1,"startTime":5,"punches":[]}"#).unwrap()).unwrap();
-        assert_eq!((card.check_time, card.start_time, card.finish_time), (None, Some(5), None));
+        assert_eq!((card.check_time, card.start_time, card.finish_time), (None, Some(SiMillis(5)), None));
         assert_eq!(
             QxChangeFeedRecord::RPC_TYPE_STR,
             const_format::concatcp!("{i:id,t:created,s|n:user_id,i|n:stage_id,i|n:change_id,s:data_type,", LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|n:data}"),
@@ -509,10 +520,10 @@ mod tests {
     #[test]
     fn read_card_times_are_times_of_day() {
         read_card(1).validate().unwrap();
-        ReadCard { start_time: Some(MAX_DAY_TIME_MS - 1), ..read_card(1) }.validate().unwrap();
-        assert!(ReadCard { start_time: Some(MAX_DAY_TIME_MS), ..read_card(1) }.validate().is_err());
-        assert!(ReadCard { check_time: Some(-1), ..read_card(1) }.validate().is_err());
-        assert!(ReadCard { punches: vec![SiPunch { code: 31, time: MAX_DAY_TIME_MS }], ..read_card(1) }.validate().is_err());
+        ReadCard { start_time: Some(SiMillis(MAX_DAY_TIME_MS - 1)), ..read_card(1) }.validate().unwrap();
+        assert!(ReadCard { start_time: Some(SiMillis(MAX_DAY_TIME_MS)), ..read_card(1) }.validate().is_err());
+        assert!(ReadCard { check_time: Some(SiMillis(-1)), ..read_card(1) }.validate().is_err());
+        assert!(ReadCard { punches: vec![SiPunch { code: 31, time: SiMillis(MAX_DAY_TIME_MS) }], ..read_card(1) }.validate().is_err());
     }
 
     #[test]

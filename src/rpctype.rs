@@ -16,7 +16,7 @@ macro_rules! impl_rpc_type {
 }
 
 impl_rpc_type!("b": bool);
-impl_rpc_type!("i": i8, i16, i32, i64, isize);
+impl_rpc_type!("i": i8, i16, i32, i64, isize, crate::qefeed::SiMillis);
 impl_rpc_type!("u": u16, u32, u64, usize);
 impl_rpc_type!("f": f32, f64);
 impl_rpc_type!("s": String, &str);
