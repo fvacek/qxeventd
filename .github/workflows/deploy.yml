@@ -1,0 +1,46 @@
+name: Deploy
+
+on:
+  push:
+    branches: [prod]
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo 'qxqx.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF21kDHN82Iw40KhRV1vIgqXXT1Fff+wDnbQOVTt8dYF' > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<'EOF'
+          Host qxqx
+              HostName qxqx.org
+              User fanda
+              IdentityFile ~/.ssh/deploy_key
+              IdentitiesOnly yes
+              StrictHostKeyChecking yes
+          EOF
+
+      - name: Upload binary
+        run: rsync -avz target/release/qxeventd qxqx:/opt/qx/qxeventd/
+
+      - name: Restart service
+        run: ssh qxqx 'sudo systemctl restart qxeventd && systemctl is-active qxeventd'
