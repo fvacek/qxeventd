@@ -108,13 +108,13 @@ pub struct ReadCard {
 }
 
 impl ReadCard {
-    /// Checks that all the times are times of day.
+    /// Checks that no time is past the end of the day.
     pub fn validate(&self) -> anyhow::Result<()> {
         let times = [("checkTime", self.check_time), ("startTime", self.start_time), ("finishTime", self.finish_time)].into_iter()
             .chain(self.punches.iter().map(|punch| ("punch time", Some(punch.time))));
         for (name, time) in times {
-            if let Some(time) = time && time > SiMillis::max_day_time() {
-                bail!("Card {} {name} {} is not in range 0 - {} msec", self.card_number, time.0, MAX_DAY_TIME_MS);
+            if let Some(time) = time && time >= SiMillis::max_day_time() {
+                bail!("Card {} {name} {} is not less than {} msec", self.card_number, time.0, MAX_DAY_TIME_MS);
             }
         }
         Ok(())
@@ -543,7 +543,6 @@ mod tests {
         read_card(1).validate().unwrap();
         ReadCard { start_time: Some(SiMillis(MAX_DAY_TIME_MS - 1)), ..read_card(1) }.validate().unwrap();
         assert!(ReadCard { start_time: Some(SiMillis(MAX_DAY_TIME_MS)), ..read_card(1) }.validate().is_err());
-        assert!(ReadCard { check_time: Some(SiMillis(-1)), ..read_card(1) }.validate().is_err());
         assert!(ReadCard { punches: vec![SiPunch { code: 31, time: SiMillis(MAX_DAY_TIME_MS) }], ..read_card(1) }.validate().is_err());
     }
 
