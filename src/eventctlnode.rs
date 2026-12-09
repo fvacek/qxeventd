@@ -20,7 +20,7 @@ use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
 use crate::qe::EventConfig;
-use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, SiMillis, DATA_TYPE_LATE_ENTRY, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
+use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, SiMillis, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
@@ -147,7 +147,7 @@ struct ListEventsResult {
 /// | `eventctl/<id>/qxChangesFeed` | `lastId`, `count`, `read`, `trim`                     | ✓            | ✓              | Service   | Service              | Service |
 ///
 /// ¹ Only the caller's own pending late entries can be changed.
-/// `qxChangesFeed:trim` is refused in Master DB mode, the queued late entries are applied by qxeventd then.
+/// `qxChangesFeed:trim` is refused in Master DB mode, the queued changes are applied by qxeventd then.
 ///
 /// A logged-in competitor is a user logged in with an e-mail (`<email>:<broker>`),
 /// `Other` is an anonymous one (e.g. `qxanonymous:<broker>`).
@@ -861,7 +861,7 @@ async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_i
                 let result = match op {
                     FeedOp::LastId => qefeed::last_id(&db).await.map(RpcValue::from),
                     FeedOp::Count => qefeed::count(&db).await.map(RpcValue::from),
-                    FeedOp::Read { ids_above, count } => qefeed::read(&db, ids_above, count, None).await
+                    FeedOp::Read { ids_above, count } => qefeed::read(&db, ids_above, count).await
                         .map(|updates| updates.into_iter().map(|update| QxChangeFeedRecord::from(update).to_rpcvalue()).collect::<Vec<_>>().into()),
                     FeedOp::Trim { up_to_id } => trim_feed(&app_state, event_id, &db, up_to_id).await.map(RpcValue::from),
                 };
@@ -871,9 +871,13 @@ async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_i
     }
 }
 
-/// Trims the feed up to `up_to_id`, refused in Master DB mode. Late entries left in the feed are applied
-/// by qxeventd itself in Master DB mode, see [`replay_queued_late_entries`], QuickEvent must not
-/// consume them then, or they would be applied twice.
+/// Trims the feed up to `up_to_id`, refused in Master DB mode. Changes left in the feed are applied
+/// by qxeventd itself in Master DB mode, see [`replay_queued_changes`], the feed is empty after
+/// a successful replay. Changes not applied yet, because the replay failed or is still running,
+/// would be lost if QuickEvent trimmed them.
+///
+/// The refusal does not prevent changes from being applied twice, QuickEvent has to trim
+/// the changes it applied before the event leaves Replica DB mode.
 async fn trim_feed(app_state: &SharedAppState, event_id: EventId, db: &async_sqlite::Pool, up_to_id: i64) -> anyhow::Result<i64> {
     if State::event_db_mode(app_state, event_id).await? == EventDbMode::Master {
         anyhow::bail!("Event {event_id} qxChangesFeed cannot be trimmed in Master DB mode");
@@ -924,8 +928,7 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, card: Rea
         EventDbMode::Master => {
             let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
             let (_, current_stage) = EventConfig::load_stages(&qxsql).await.map_err(anyhow_to_rpc_error)?;
-            let id = qxsql.create_record_with_recchng("cards", &read_card_record(&card, current_stage as i64), None).await
-                .map_err(anyhow_to_rpc_error)?;
+            let id = write_read_card(&qxsql, &card, current_stage).await.map_err(anyhow_to_rpc_error)?;
             shvproto::to_rpcvalue(&id).map_err(|err| str_to_rpc_error(&err.to_string()))
         }
         EventDbMode::Replica => {
@@ -945,6 +948,11 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, card: Rea
         }
         db_mode => Err(str_to_rpc_error(&format!("Read cards cannot be pushed in {db_mode:?} DB mode"))),
     }
+}
+
+/// Writes the card readout of `stage` to the master event DB, returns the `cards` ID.
+async fn write_read_card(qxsql: &LocalEventSqlApi, card: &ReadCard, stage: usize) -> anyhow::Result<qxsql::RecId> {
+    qxsql.create_record_with_recchng("cards", &read_card_record(card, stage as i64), None).await
 }
 
 /// QuickEvent SI time of a card without the time.
@@ -1027,15 +1035,17 @@ async fn write_late_entry_change(qxsql: &LocalEventSqlApi, params: LateEntryPara
     }
 }
 
-/// Applies late entry updates queued in the feed in Replica DB mode to the master event DB,
-/// once the event is in Master DB mode. The updates were authorized when they were queued, so they
-/// are applied as they are. Applied updates are trimmed in the feed, other changes (e.g. read cards)
-/// stay there for QuickEvent. The replay stops on a DB error, so the rest is applied next time.
-/// Returns the number of applied updates.
-pub(crate) async fn replay_queued_late_entries(app_state: &SharedAppState, event_id: EventId, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<usize> {
+/// Applies changes queued in the feed in Replica DB mode to the master event DB, once the event
+/// is in Master DB mode, QuickEvent is not the master anymore then. Late entry updates were
+/// authorized when they were queued, so they are applied as they are, read cards are written
+/// to the stage being run when they were pushed, see [`EventConfig::stage_at`].
+/// Applied changes are trimmed in the feed.
+/// The replay stops on a DB error, so the rest is applied next time.
+/// Returns the number of applied changes.
+pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: EventId, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<usize> {
     let event = State::opened_event(app_state, event_id).await?;
-    // Concurrent replays would apply the same updates twice.
-    let _replay = event.lock_late_entries_replay().await;
+    // Concurrent replays would apply the same changes twice.
+    let _replay = event.lock_feed_replay().await;
     let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
     let mut applied = 0;
     loop {
@@ -1044,24 +1054,34 @@ pub(crate) async fn replay_queued_late_entries(app_state: &SharedAppState, event
         }
         let updates = {
             let db = event.use_qefeed_db().await?;
-            qefeed::read(&db, 0, qefeed::MAX_READ_RECORDS, Some(DATA_TYPE_LATE_ENTRY)).await?
+            qefeed::read(&db, 0, qefeed::MAX_READ_RECORDS).await?
         };
         if updates.is_empty() {
             return Ok(applied);
         }
         for update in updates {
             let update_id = update.id;
-            let (QxChangeData::LateEntry(late_entry), Some(stage_id), Some(user_id)) = (update.data, update.stage_id, update.user_id) else {
-                anyhow::bail!("Queued late entry update {update_id} of event {event_id} is missing its stage or user ID");
-            };
-            let params = LateEntryParams {
-                stage_id,
-                change_id: update.change_id,
-                late_entry,
-                issuer: None,
-            };
-            write_late_entry_change(&qxsql, params, user_id, update.created).await
-                .map_err(|err| anyhow::anyhow!("Failed to apply queued late entry update {update_id} of event {event_id}: {err}"))?;
+            match update.data {
+                QxChangeData::LateEntry(late_entry) => {
+                    let (Some(stage_id), Some(user_id)) = (update.stage_id, update.user_id) else {
+                        anyhow::bail!("Queued late entry update {update_id} of event {event_id} is missing its stage or user ID");
+                    };
+                    let params = LateEntryParams {
+                        stage_id,
+                        change_id: update.change_id,
+                        late_entry,
+                        issuer: None,
+                    };
+                    write_late_entry_change(&qxsql, params, user_id, update.created).await
+                        .map_err(|err| anyhow::anyhow!("Failed to apply queued late entry update {update_id} of event {event_id}: {err}"))?;
+                }
+                QxChangeData::ReadCard(card) => {
+                    // the stage being run when the card was pushed, the current stage may have changed since
+                    let stage = EventConfig::load(&qxsql).await?.stage_at(update.created);
+                    write_read_card(&qxsql, &card, stage).await
+                        .map_err(|err| anyhow::anyhow!("Failed to write queued read card {update_id} of event {event_id}: {err}"))?;
+                }
+            }
             applied += 1;
             let db = event.use_qefeed_db().await?;
             qefeed::trim_record(&db, update_id).await?;

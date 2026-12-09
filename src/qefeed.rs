@@ -6,10 +6,12 @@
 //! see [`FeedOp`].
 //!
 //! - `LateEntry`: In Replica DB mode the master event DB is in QuickEvent, which can be unreachable
-//!   at the moment a late entry is made, the late entry update is queued instead. Updates left in
-//!   the feed when the event is switched to Master DB mode are applied to the local master DB by
-//!   qxeventd itself, see [`crate::eventctlnode::replay_queued_late_entries`].
-//! - `ReadCard`: card readouts pushed by `eventctl:pushReadCard` (e.g. by a mobile SI reader).
+//!   at the moment a late entry is made, the late entry update is queued instead.
+//! - `ReadCard`: card readouts pushed by `eventctl:pushReadCard` (e.g. by a mobile SI reader)
+//!   in Replica DB mode.
+//!
+//! Changes left in the feed when the event is switched to Master DB mode are applied to the local
+//! master DB by qxeventd itself, see [`crate::eventctlnode::replay_queued_changes`].
 //!
 //! The table is a record log, like a file it can only be appended. Record IDs are increasing and
 //! never reused. The last ID is the ID of the last record ever appended, it is not the number
@@ -268,15 +270,15 @@ pub async fn trim_record(db: &Pool, id: i64) -> anyhow::Result<bool> {
     Ok(count > 0)
 }
 
-/// Up to `count` records with ID greater than `ids_above`, at most [`MAX_READ_RECORDS`],
-/// optionally of `data_type` only. Trimmed records are skipped.
-pub(crate) async fn read(db: &Pool, ids_above: i64, count: i64, data_type: Option<&'static str>) -> anyhow::Result<Vec<QxChangeUpdate>> {
+/// Up to `count` records with ID greater than `ids_above`, at most [`MAX_READ_RECORDS`].
+/// Trimmed records are skipped.
+pub(crate) async fn read(db: &Pool, ids_above: i64, count: i64) -> anyhow::Result<Vec<QxChangeUpdate>> {
     let count = count.min(MAX_READ_RECORDS);
     let rows = db.conn(move |conn| {
         let mut stmt = conn.prepare(
             "SELECT id, created, user_id, stage_id, change_id, data_type, data FROM qxchanges
-                WHERE id > ?1 AND trimmed IS NULL AND (?3 IS NULL OR data_type = ?3) ORDER BY id LIMIT ?2")?;
-        stmt.query_map(params![ids_above, count, data_type], |row| Ok((
+                WHERE id > ?1 AND trimmed IS NULL ORDER BY id LIMIT ?2")?;
+        stmt.query_map(params![ids_above, count], |row| Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
@@ -424,7 +426,7 @@ mod tests {
             let db = open_qefeed_db(&dir.path().join("1/qefeed.sqlite").to_string_lossy()).await.unwrap();
             assert_eq!(last_id(&db).await.unwrap(), 0);
             assert_eq!(count(&db).await.unwrap(), 0);
-            assert!(read(&db, 0, 10, None).await.unwrap().is_empty());
+            assert!(read(&db, 0, 10).await.unwrap().is_empty());
 
             let updates = [
                 late_entry_update(None, Some(new_entry(5))),
@@ -438,24 +440,22 @@ mod tests {
             assert_eq!(last_id(&db).await.unwrap(), 4);
             assert_eq!(count(&db).await.unwrap(), 4);
 
-            let read_all = read(&db, 0, 10, None).await.unwrap();
+            let read_all = read(&db, 0, 10).await.unwrap();
             let expected: Vec<_> = updates.iter().enumerate().map(|(ix, u)| QxChangeUpdate { id: ix as i64 + 1, ..u.clone() }).collect();
             assert_eq!(read_all, expected);
-            assert_eq!(read(&db, 1, 1, None).await.unwrap(), expected[1..2]);
-            assert!(read(&db, 4, 10, None).await.unwrap().is_empty());
-            let late_entries = read(&db, 0, 10, Some(DATA_TYPE_LATE_ENTRY)).await.unwrap();
-            assert_eq!(late_entries.iter().map(|u| u.id).collect::<Vec<_>>(), [1, 3, 4]);
+            assert_eq!(read(&db, 1, 1).await.unwrap(), expected[1..2]);
+            assert!(read(&db, 4, 10).await.unwrap().is_empty());
 
             // a single record can be trimmed, other records stay
             assert!(trim_record(&db, 3).await.unwrap());
             assert!(!trim_record(&db, 3).await.unwrap());
-            assert_eq!(read(&db, 0, 10, None).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [1, 2, 4]);
+            assert_eq!(read(&db, 0, 10).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [1, 2, 4]);
 
             // trimmed records are not available, but the last ID and IDs stay
             assert_eq!(trim(&db, 2).await.unwrap(), 2);
             assert_eq!(trim(&db, 2).await.unwrap(), 0);
             assert_eq!(count(&db).await.unwrap(), 1);
-            assert_eq!(read(&db, 0, 10, None).await.unwrap(), expected[3..]);
+            assert_eq!(read(&db, 0, 10).await.unwrap(), expected[3..]);
             assert_eq!(trim(&db, 4).await.unwrap(), 1);
             assert_eq!(last_id(&db).await.unwrap(), 4);
             assert_eq!(count(&db).await.unwrap(), 0);
@@ -468,7 +468,7 @@ mod tests {
             // reopened DB keeps the records
             let db = open_qefeed_db(&dir.path().join("1/qefeed.sqlite").to_string_lossy()).await.unwrap();
             assert_eq!(last_id(&db).await.unwrap(), 5);
-            assert_eq!(read(&db, 0, 10, None).await.unwrap().len(), 1);
+            assert_eq!(read(&db, 0, 10).await.unwrap().len(), 1);
         });
     }
 
@@ -496,7 +496,7 @@ mod tests {
                 QxChangeUpdate { id: 2, ..late_entry_update(Some(7), Some(new_entry(5))) },
                 QxChangeUpdate { id: 3, ..late_entry_update(Some(7), None) },
             ];
-            assert_eq!(read(&db, 0, 10, None).await.unwrap(), expected);
+            assert_eq!(read(&db, 0, 10).await.unwrap(), expected);
             assert_eq!(append(&db, &read_card_update(1)).await.unwrap(), 5);
         });
     }

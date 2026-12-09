@@ -82,6 +82,18 @@ impl EventConfig {
         Ok(stages_from(&config_values(&result.rows)))
     }
 
+    /// Stage being run at `time`, the last one started at `time` or before, the first one if `time`
+    /// is before all stage starts. Stages without the start time are skipped,
+    /// it is the current stage if no stage has it.
+    pub(crate) fn stage_at(&self, time: DateTime<FixedOffset>) -> usize {
+        let starts = || self.stages.iter().enumerate()
+            .filter(|(_, stage)| stage.start_date_time != DateTime::<FixedOffset>::default())
+            .map(|(ix, stage)| (stage.start_date_time, ix + 1));
+        starts().filter(|(start, _)| *start <= time).max()
+            .or_else(|| starts().min())
+            .map_or(self.current_stage, |(_, stage)| stage)
+    }
+
     fn stage(&self, stage: usize) -> Option<&StageConfig> {
         stage.checked_sub(1).and_then(|ix| self.stages.get(ix))
     }
@@ -115,4 +127,35 @@ pub(crate) fn normalize_time(time: &str) -> Option<String> {
         .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M"))
         .ok()
         .map(|t| t.format("%H:%M:%S").to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn time(time: &str) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(time).unwrap()
+    }
+
+    #[test]
+    fn stage_at_time() {
+        let config = |starts: &[Option<&str>]| EventConfig {
+            stage_count: starts.len(),
+            current_stage: 2,
+            stages: starts.iter().map(|start| StageConfig { start_date_time: start.map(time).unwrap_or_default() }).collect(),
+            ..Default::default()
+        };
+        let config3 = config(&[Some("2026-12-01T10:00:00+01:00"), Some("2026-12-02T10:00:00+01:00"), Some("2026-12-03T10:00:00+01:00")]);
+        assert_eq!(config3.stage_at(time("2026-12-01T09:00:00+01:00")), 1);
+        assert_eq!(config3.stage_at(time("2026-12-01T10:00:00+01:00")), 1);
+        assert_eq!(config3.stage_at(time("2026-12-02T08:00:00+00:00")), 1);
+        assert_eq!(config3.stage_at(time("2026-12-02T09:00:00+00:00")), 2);
+        assert_eq!(config3.stage_at(time("2026-12-10T10:00:00+01:00")), 3);
+        // stages without the start time are skipped
+        let config2 = config(&[None, Some("2026-12-02T10:00:00+01:00"), Some("2026-12-03T10:00:00+01:00")]);
+        assert_eq!(config2.stage_at(time("2026-12-01T10:00:00+01:00")), 2);
+        assert_eq!(config2.stage_at(time("2026-12-03T10:00:00+01:00")), 3);
+        // the current stage without any start time
+        assert_eq!(config(&[None, None, None]).stage_at(time("2026-12-03T10:00:00+01:00")), 2);
+    }
 }

@@ -1719,7 +1719,7 @@ fn late_entries_feed_access_rights() {
         assert!(client.call(qxchanges_feed_request(event_id, "read", "[-1,10]", "fanda", AccessLevel::Read)).await.is_err());
         assert!(client.call(qxchanges_feed_request(event_id, "write", "", "fanda", AccessLevel::Read)).await.is_err());
 
-        // late entries left in the feed are applied by qxeventd in Master DB mode, QuickEvent must not trim them
+        // changes left in the feed are applied by qxeventd in Master DB mode, QuickEvent must not trim them
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         assert_error_contains(client.call(qxchanges_feed_request(event_id, "trim", "0", "fanda", AccessLevel::Read)).await, "Master DB mode");
         client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.expect("read in Master DB mode");
@@ -1737,10 +1737,15 @@ async fn query_rows(client: &mut TestClient, event_id: i64, query: &str) -> Vec<
 }
 
 #[test]
-fn late_entries_queued_in_replica_mode_are_applied_in_master_mode() {
+fn changes_queued_in_replica_mode_are_applied_in_master_mode() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
+        // the current stage 2 has not started yet
+        for (stage, start) in [(1, "2020-01-01T10:00:00+01:00"), (2, "2099-01-01T10:00:00+01:00"), (3, "2099-01-02T10:00:00+01:00")] {
+            let sql = format!(r#"["INSERT OR REPLACE INTO config (id, cvalue) VALUES ('stage.{stage}.startDateTime', '{start}')",{{}}]"#);
+            client.call(request(&format!("eventctl/{event_id}/sql"), "exec", &sql, "fanda", AccessLevel::Read)).await.unwrap();
+        }
         let existing_id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap().as_int();
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         let qxchanges_before = qxchanges_count(&mut client, event_id).await;
@@ -1762,16 +1767,20 @@ fn late_entries_queued_in_replica_mode_are_applied_in_master_mode() {
         assert!(rows[0].starts_with(r#"["eve@example.com",3,"classes",6,"#) && rows[0].contains("Novak"), "{}", rows[0]);
         assert!(rows[1].starts_with(r#"["eve@example.com",2,"classes",7,"#), "{}", rows[1]);
 
-        // the late entries are consumed, the read card is left for QuickEvent
+        // the read card is written to the stage being run when it was pushed
+        let cards = query_rows(&mut client, event_id, "SELECT siId, stageId FROM cards").await;
+        assert_eq!(cards.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), ["[8001234,1]"]);
+
+        // all the changes are consumed
         let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
-        let feed: Vec<_> = feed.as_list().iter().map(|r| (r.as_map()["id"].as_int(), r.as_map()["data_type"].as_str().to_string())).collect();
-        assert_eq!(feed, [(3, "ReadCard".to_string())]);
+        assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
         assert_eq!(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await.unwrap(), RpcValue::from(5));
 
         // switching the mode again does not apply anything twice
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before + 1);
+        assert_eq!(query_rows(&mut client, event_id, "SELECT count(*) FROM cards").await[0].as_list()[0], RpcValue::from(1));
     });
 }
 
