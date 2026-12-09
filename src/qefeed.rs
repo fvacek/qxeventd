@@ -13,8 +13,9 @@
 //!
 //! The table is a record log, like a file it can only be appended. Record IDs are increasing and
 //! never reused. The last ID is the ID of the last record ever appended, it is not the number
-//! of records available, because trimmed records are gone.
+//! of records available, because trimmed records are not available.
 //! A consumer reads records with IDs above the last ID it has seen and trims the consumed ones.
+//! Trimmed records are not deleted, they are marked by the `trimmed` time and kept as a backup.
 
 use std::path::Path;
 
@@ -61,6 +62,8 @@ const MIGRATION_ARRAY: &[M] = &[
         INSERT INTO sqlite_sequence (name, seq) SELECT 'qxchanges', seq FROM sqlite_sequence WHERE name = 'lateentries';
         DROP TABLE lateentries;",
     ),
+    // trimmed records are kept as a backup, the time of trimming is set instead of deleting them
+    M::up("ALTER TABLE qxchanges ADD COLUMN trimmed TEXT;"),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_ARRAY);
 
@@ -242,21 +245,27 @@ pub async fn last_id(db: &Pool) -> anyhow::Result<i64> {
 
 /// Number of records available for reading, trimmed records are not counted.
 pub async fn count(db: &Pool) -> anyhow::Result<i64> {
-    let count = db.conn(|conn| conn.query_row("SELECT COUNT(*) FROM qxchanges", [], |row| row.get(0))).await?;
+    let count = db.conn(|conn| conn.query_row("SELECT COUNT(*) FROM qxchanges WHERE trimmed IS NULL", [], |row| row.get(0))).await?;
     Ok(count)
 }
 
-/// Removes records with ID not greater than `up_to_id`, returns the number of removed records.
-/// The last ID is not changed, IDs of removed records are not reused.
+/// Trims records with ID not greater than `up_to_id`, returns the number of newly trimmed records.
+/// Trimmed records are kept, marked by the time of trimming, they are not available for reading anymore.
 pub async fn trim(db: &Pool, up_to_id: i64) -> anyhow::Result<i64> {
-    let removed = db.conn(move |conn| conn.execute("DELETE FROM qxchanges WHERE id <= ?1", [up_to_id])).await?;
-    Ok(removed as i64)
+    let trimmed = chrono::Utc::now().to_rfc3339();
+    let count = db.conn(move |conn| {
+        conn.execute("UPDATE qxchanges SET trimmed = ?2 WHERE id <= ?1 AND trimmed IS NULL", params![up_to_id, trimmed])
+    }).await?;
+    Ok(count as i64)
 }
 
-/// Removes the record `id`, returns whether it existed.
-pub async fn remove(db: &Pool, id: i64) -> anyhow::Result<bool> {
-    let removed = db.conn(move |conn| conn.execute("DELETE FROM qxchanges WHERE id = ?1", [id])).await?;
-    Ok(removed > 0)
+/// Trims the record `id` only, returns whether it was available.
+pub async fn trim_record(db: &Pool, id: i64) -> anyhow::Result<bool> {
+    let trimmed = chrono::Utc::now().to_rfc3339();
+    let count = db.conn(move |conn| {
+        conn.execute("UPDATE qxchanges SET trimmed = ?2 WHERE id = ?1 AND trimmed IS NULL", params![id, trimmed])
+    }).await?;
+    Ok(count > 0)
 }
 
 /// Up to `count` records with ID greater than `ids_above`, at most [`MAX_READ_RECORDS`],
@@ -266,7 +275,7 @@ pub(crate) async fn read(db: &Pool, ids_above: i64, count: i64, data_type: Optio
     let rows = db.conn(move |conn| {
         let mut stmt = conn.prepare(
             "SELECT id, created, user_id, stage_id, change_id, data_type, data FROM qxchanges
-                WHERE id > ?1 AND (?3 IS NULL OR data_type = ?3) ORDER BY id LIMIT ?2")?;
+                WHERE id > ?1 AND trimmed IS NULL AND (?3 IS NULL OR data_type = ?3) ORDER BY id LIMIT ?2")?;
         stmt.query_map(params![ids_above, count, data_type], |row| Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
@@ -437,18 +446,22 @@ mod tests {
             let late_entries = read(&db, 0, 10, Some(DATA_TYPE_LATE_ENTRY)).await.unwrap();
             assert_eq!(late_entries.iter().map(|u| u.id).collect::<Vec<_>>(), [1, 3, 4]);
 
-            // a single record can be removed, other records stay
-            assert!(remove(&db, 3).await.unwrap());
-            assert!(!remove(&db, 3).await.unwrap());
+            // a single record can be trimmed, other records stay
+            assert!(trim_record(&db, 3).await.unwrap());
+            assert!(!trim_record(&db, 3).await.unwrap());
             assert_eq!(read(&db, 0, 10, None).await.unwrap().iter().map(|u| u.id).collect::<Vec<_>>(), [1, 2, 4]);
 
-            // trimmed records are gone, but the last ID and IDs stay
+            // trimmed records are not available, but the last ID and IDs stay
             assert_eq!(trim(&db, 2).await.unwrap(), 2);
+            assert_eq!(trim(&db, 2).await.unwrap(), 0);
             assert_eq!(count(&db).await.unwrap(), 1);
             assert_eq!(read(&db, 0, 10, None).await.unwrap(), expected[3..]);
             assert_eq!(trim(&db, 4).await.unwrap(), 1);
             assert_eq!(last_id(&db).await.unwrap(), 4);
             assert_eq!(count(&db).await.unwrap(), 0);
+            // trimmed records are kept as a backup
+            let trimmed = db.conn(|conn| conn.query_row("SELECT COUNT(*) FROM qxchanges WHERE trimmed IS NOT NULL", [], |row| row.get::<_, i64>(0))).await.unwrap();
+            assert_eq!(trimmed, 4);
             assert_eq!(append(&db, &updates[0]).await.unwrap(), 5);
             db.close().await.unwrap();
 

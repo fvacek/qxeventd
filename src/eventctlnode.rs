@@ -147,6 +147,7 @@ struct ListEventsResult {
 /// | `eventctl/<id>/qxChangesFeed` | `lastId`, `count`, `read`, `trim`                     | ✓            | ✓              | Service   | Service              | Service |
 ///
 /// ¹ Only the caller's own pending late entries can be changed.
+/// `qxChangesFeed:trim` is refused in Master DB mode, the queued late entries are applied by qxeventd then.
 ///
 /// A logged-in competitor is a user logged in with an e-mail (`<email>:<broker>`),
 /// `Other` is an anonymous one (e.g. `qxanonymous:<broker>`).
@@ -862,12 +863,22 @@ async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_i
                     FeedOp::Count => qefeed::count(&db).await.map(RpcValue::from),
                     FeedOp::Read { ids_above, count } => qefeed::read(&db, ids_above, count, None).await
                         .map(|updates| updates.into_iter().map(|update| QxChangeFeedRecord::from(update).to_rpcvalue()).collect::<Vec<_>>().into()),
-                    FeedOp::Trim { up_to_id } => qefeed::trim(&db, up_to_id).await.map(RpcValue::from),
+                    FeedOp::Trim { up_to_id } => trim_feed(&app_state, event_id, &db, up_to_id).await.map(RpcValue::from),
                 };
                 result.map_err(anyhow_to_rpc_error)
             })
         }
     }
+}
+
+/// Trims the feed up to `up_to_id`, refused in Master DB mode. Late entries left in the feed are applied
+/// by qxeventd itself in Master DB mode, see [`replay_queued_late_entries`], QuickEvent must not
+/// consume them then, or they would be applied twice.
+async fn trim_feed(app_state: &SharedAppState, event_id: EventId, db: &async_sqlite::Pool, up_to_id: i64) -> anyhow::Result<i64> {
+    if State::event_db_mode(app_state, event_id).await? == EventDbMode::Master {
+        anyhow::bail!("Event {event_id} qxChangesFeed cannot be trimmed in Master DB mode");
+    }
+    qefeed::trim(db, up_to_id).await
 }
 
 /// Emits the new last ID of the `eventctl/<event_id>/qxChangesFeed` node.
@@ -1018,7 +1029,7 @@ async fn write_late_entry_change(qxsql: &LocalEventSqlApi, params: LateEntryPara
 
 /// Applies late entry updates queued in the feed in Replica DB mode to the master event DB,
 /// once the event is in Master DB mode. The updates were authorized when they were queued, so they
-/// are applied as they are. Applied updates are removed from the feed, other changes (e.g. read cards)
+/// are applied as they are. Applied updates are trimmed in the feed, other changes (e.g. read cards)
 /// stay there for QuickEvent. The replay stops on a DB error, so the rest is applied next time.
 /// Returns the number of applied updates.
 pub(crate) async fn replay_queued_late_entries(app_state: &SharedAppState, event_id: EventId, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<usize> {
@@ -1053,7 +1064,7 @@ pub(crate) async fn replay_queued_late_entries(app_state: &SharedAppState, event
                 .map_err(|err| anyhow::anyhow!("Failed to apply queued late entry update {update_id} of event {event_id}: {err}"))?;
             applied += 1;
             let db = event.use_qefeed_db().await?;
-            qefeed::remove(&db, update_id).await?;
+            qefeed::trim_record(&db, update_id).await?;
         }
     }
 }

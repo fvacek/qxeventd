@@ -1706,6 +1706,8 @@ fn late_entries_feed_access_rights() {
             assert!(res.contains(&format!(r#""{method}""#)), "{method}: {res}");
         }
 
+        // QuickEvent consumes the feed in Replica DB mode
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         for (method, param) in [("lastId", ""), ("read", "[0,10]"), ("trim", "0")] {
             // neither a competitor nor an organizer member can access the feed
             for user in ["eve@example.com", "olga", "qxanonymous"] {
@@ -1716,6 +1718,11 @@ fn late_entries_feed_access_rights() {
         }
         assert!(client.call(qxchanges_feed_request(event_id, "read", "[-1,10]", "fanda", AccessLevel::Read)).await.is_err());
         assert!(client.call(qxchanges_feed_request(event_id, "write", "", "fanda", AccessLevel::Read)).await.is_err());
+
+        // late entries left in the feed are applied by qxeventd in Master DB mode, QuickEvent must not trim them
+        set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
+        assert_error_contains(client.call(qxchanges_feed_request(event_id, "trim", "0", "fanda", AccessLevel::Read)).await, "Master DB mode");
+        client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.expect("read in Master DB mode");
 
         // the feed is a part of the opened event API
         client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
