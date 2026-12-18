@@ -8,7 +8,7 @@ use qxsql::{QxSqlApiRecChng, RecId, RecSqlCommand};
 use shvclient::ClientCommandSender;
 use crate::localdbsqlapi::LocalDbSqlApi;
 use crate::runchange::EffectiveMasterDbSqlApi;
-use crate::state::{EventId, OpenEventCtl, SharedAppState, State};
+use crate::state::{EventId, OpenEventCtl, SharedAppState};
 
 pub struct LocalEventSqlApi {
     event_id: EventId,
@@ -24,14 +24,12 @@ impl LocalEventSqlApi {
             rpc_client,
         }
     }
-    /// The app state lock is released when this returns, it must not be held during
-    /// [`OpenEventCtl::use_db`] usage, see [`OpenEventCtl`].
-    async fn opened_event(&self) -> anyhow::Result<Arc<OpenEventCtl>> {
-        State::opened_event(&self.app_state, self.event_id).await
+    fn opened_event(&self) -> anyhow::Result<Arc<OpenEventCtl>> {
+        self.app_state.opened_event(self.event_id)
     }
     /// See [`LocalDbSqlApi::query_read_only`].
     pub async fn query_read_only(&self, query: &str, params: Option<&Record>) -> anyhow::Result<QueryResult> {
-        let event = self.opened_event().await?;
+        let event = self.opened_event()?;
         let db = event.use_db().await?;
         LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone()).query_read_only(query, params).await
     }
@@ -49,21 +47,21 @@ impl LocalEventSqlApi {
 #[async_trait]
 impl qxsql::QxSqlApi for LocalEventSqlApi {
     async fn query(&self, query: &str, params: Option<&Record>) -> anyhow::Result<QueryResult> {
-        let event = self.opened_event().await?;
+        let event = self.opened_event()?;
         let db = event.use_db().await?;
         let qxsql = LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone());
         qxsql.query(query, params).await
     }
 
     async fn exec(&self, query: &str, params: Option<&Record>) -> anyhow::Result<ExecResult> {
-        let event = self.opened_event().await?;
+        let event = self.opened_event()?;
         let db = event.use_db().await?;
         let qxsql = LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone());
         qxsql.exec(query, params).await
     }
 
     async fn transaction_batch(&self, commands: &[RecSqlCommand], issuer: Option<String>) -> anyhow::Result<Vec<RecId>> {
-        let event = self.opened_event().await?;
+        let event = self.opened_event()?;
         let db = event.use_db().await?;
         let qxsql = LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone());
         qxsql.transaction_batch(commands, issuer).await

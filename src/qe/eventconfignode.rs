@@ -10,7 +10,7 @@ use crate::eventsqlapi::LocalEventSqlApi;
 use crate::rpctype::RpcTypeStr;
 use crate::rpcvalueext::RpcValueExt;
 use crate::{anyhow_to_rpc_error, split_first_fragment, str_to_rpc_error};
-use crate::state::{EventDbMode, EventId, SharedAppState, State};
+use crate::state::{EventDbMode, EventId, SharedAppState};
 
 const METH_GET: &str = "get";
 const METH_SET: &str = "set";
@@ -240,7 +240,7 @@ pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: Event
                     let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods).await;
                     let issuer = sanitize_user_id(&rq).map(str::to_owned);
                     m.resolve(rights, async move || {
-                        let db_mode = State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+                        let db_mode = app_state.event_db_mode(event_id).await.map_err(anyhow_to_rpc_error)?;
                         if db_mode != EventDbMode::Master {
                             return Err(str_to_rpc_error(&format!("Event config can be set only in Master DB mode, current mode: {db_mode:?}")));
                         }

@@ -64,8 +64,7 @@ impl StaticNode for AppNode {
             }
             Some(METH_QUIT) => {
                 log::info!("Exit method called, initiating graceful shutdown");
-                // bound first, so the write guard is released before the match arms
-                let result = self.app_state.write().await.quit_app(client_command_sender).await;
+                let result = self.app_state.quit_app(client_command_sender).await;
                 match result {
                     Ok(_) => Some(Ok(shvproto::RpcValue::from(()))),
                     Err(e) => Some(Err(anyhow_to_rpc_error(e))),

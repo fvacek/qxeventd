@@ -191,11 +191,10 @@ fn is_admin(rq: &RpcMessage) -> bool {
 /// (unknown event, banned user, API token of another event).
 pub(crate) async fn caller_event_role(rq: &RpcMessage, app_state: &SharedAppState, event_id: EventId) -> Option<EventRole> {
     // 1. Resolve the event; reject if unavailable.
-    let Ok(event_record) = State::event_record(app_state, event_id).await else {
+    let Ok(event) = app_state.event_record(event_id).await else {
         warn!("Invalid event id: {event_id}");
         return None;
     };
-    let event = event_record.read().await;
     let event_record = &event.record;
 
     // 2. Identify the user and reject if banned, regardless of API token.
@@ -308,8 +307,8 @@ fn permission_denied(msg: &str) -> RpcError {
 /// SQL API of the opened event's master DB, which is in QuickEvent in Replica mode.
 /// The replica is updated by the `recchng` signals QuickEvent emits then.
 async fn master_db_sql_api(event_id: EventId, app_state: SharedAppState, client_cmd_tx: ClientCommandSender) -> Result<Box<dyn EffectiveMasterDbSqlApi>, RpcError> {
-    app_state.read().await.opened_event_status(event_id).await.map_err(anyhow_to_rpc_error)?;
-    match State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)? {
+    app_state.opened_event_status(event_id).map_err(anyhow_to_rpc_error)?;
+    match app_state.event_db_mode(event_id).await.map_err(anyhow_to_rpc_error)? {
         EventDbMode::Master => Ok(Box::new(LocalEventSqlApi::new(event_id, app_state, client_cmd_tx))),
         EventDbMode::Replica => Ok(Box::new(RemoteEventSqlApi::new(event_id, client_cmd_tx))),
         db_mode => Err(str_to_rpc_error(&format!("Event data cannot be updated in {db_mode:?} DB mode"))),
@@ -437,7 +436,7 @@ pub(crate) async fn request_handler(
                         METH_EVENT_RECORD => m.resolve(EVENTCTL_ROOT_METHODS, async move || {
                             let p = EventIdParam::try_from_rpcvalue(rq.param().unwrap_or_default())
                                 .map_err(anyhow_to_rpc_error)?;
-                            let res = app_state.read().await.load_event_record(p.event_id).await;
+                            let res = app_state.load_event_record(p.event_id).await;
                             res.map(|record| record.to_rpcvalue()).map_err(anyhow_to_rpc_error)
                         }),
                         METH_API_TOKEN => {
@@ -447,7 +446,7 @@ pub(crate) async fn request_handler(
                             };
                             let role = caller_event_role(&rq, &app_state, p.event_id).await;
                             m.resolve(owner_or_api_token_method_rights(method, EVENTCTL_ROOT_METHODS, role), async move || {
-                                let api_token = State::event_api_token(&app_state, p.event_id).await
+                                let api_token = app_state.event_api_token(p.event_id).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(RpcValue::from(api_token))
                             })
@@ -481,7 +480,7 @@ pub(crate) async fn request_handler(
                             })
                         },
                         METH_LIST_EVENTS => m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                            let events = app_state.read().await.list_events().await
+                            let events = app_state.list_events().await
                                 .map_err(anyhow_to_rpc_error)?;
                             Ok(ListEventsResult { events }.to_rpcvalue())
                         }),
@@ -558,7 +557,7 @@ pub(crate) async fn request_handler(
                     let method = m.method();
                     match method {
                         METH_EVENT_STATUS => m.resolve(EVENTCTL_NODE_METHODS, async move || {
-                            let res = app_state.read().await.opened_event_status(event_id).await;
+                            let res = app_state.opened_event_status(event_id);
                             res.map(|status| status.to_rpcvalue()).map_err(anyhow_to_rpc_error)
                         }),
                         METH_EVENT_UPDATE_LATE_ENTRY => {
@@ -574,8 +573,8 @@ pub(crate) async fn request_handler(
                                 let Some(user_id) = role.user_id().or_else(|| sanitize_user_id(&rq)).map(str::to_string) else {
                                     return Err(str_to_rpc_error("user id is required"));
                                 };
-                                app_state.read().await.opened_event_status(event_id).await.map_err(anyhow_to_rpc_error)?;
-                                let db_mode = State::event_db_mode(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+                                app_state.opened_event_status(event_id).map_err(anyhow_to_rpc_error)?;
+                                let db_mode = app_state.event_db_mode(event_id).await.map_err(anyhow_to_rpc_error)?;
                                 if !matches!(db_mode, EventDbMode::Master | EventDbMode::Replica) {
                                     return Err(str_to_rpc_error(&format!("Late entries cannot be updated in {db_mode:?} DB mode")));
                                 }
@@ -631,10 +630,10 @@ pub(crate) async fn request_handler(
                             res.map_err(anyhow_to_rpc_error)
                         }),
                         METH_EVENT_IS_OPEN => m.resolve(EVENTCTL_NODE_METHODS, async move || {
-                            Ok::<_, shvrpc::rpcmessage::RpcError>(RpcValue::from(app_state.read().await.open_events.contains_key(&event_id)))
+                            Ok::<_, shvrpc::rpcmessage::RpcError>(RpcValue::from(app_state.is_event_open(event_id)))
                         }),
                         METH_EVENT_DB_MODE => m.resolve(EVENTCTL_NODE_METHODS, async move || {
-                            let db_mode = State::event_db_mode(&app_state, event_id).await
+                            let db_mode = app_state.event_db_mode(event_id).await
                                 .map_err(anyhow_to_rpc_error)?;
                             Ok(db_mode.to_rpcvalue())
                         }),
@@ -790,8 +789,8 @@ pub(crate) async fn request_handler(
                         });
                     }
                     filenode::resolve_op(&m, &rq, methods, rights, async move |op| {
-                        // commit holds the write lock, so it cannot move the file under a running modification
-                        let _commit_guard = if op.modifies_file() { Some(app_state.read().await) } else { None };
+                        // commit holds the lifecycle write lock, so it cannot move the file under a running modification
+                        let _commit_guard = if op.modifies_file() { Some(app_state.lock_lifecycle_shared().await) } else { None };
                         let file = pushed_event_db_file(event_id);
                         smol::unblock(move || op.execute(std::path::Path::new(&file))).await
                     }).await
@@ -856,7 +855,7 @@ async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_i
             };
             let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), m.method().to_owned(), methods).await;
             m.resolve(rights, async move || {
-                let event = State::opened_event(&app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+                let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
                 let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
                 let result = match op {
                     FeedOp::LastId => qefeed::last_id(&db).await.map(RpcValue::from),
@@ -879,7 +878,7 @@ async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_i
 /// The refusal does not prevent changes from being applied twice, QuickEvent has to trim
 /// the changes it applied before the event leaves Replica DB mode.
 async fn trim_feed(app_state: &SharedAppState, event_id: EventId, db: &async_sqlite::Pool, up_to_id: i64) -> anyhow::Result<i64> {
-    if State::event_db_mode(app_state, event_id).await? == EventDbMode::Master {
+    if app_state.event_db_mode(event_id).await? == EventDbMode::Master {
         anyhow::bail!("Event {event_id} qxChangesFeed cannot be trimmed in Master DB mode");
     }
     qefeed::trim(db, up_to_id).await
@@ -903,10 +902,7 @@ fn parse_sha1_param(param: &RpcValue) -> anyhow::Result<Vec<u8>> {
 }
 
 async fn list_events(app_state: SharedAppState) -> Vec<String> {
-    let mut events = app_state.read().await.open_events.keys().cloned().collect::<Vec<_>>();
-    events.sort();
-
-    events
+    app_state.open_event_ids()
         .into_iter()
         .map(|id| format!("{id}"))
         .collect()
@@ -924,7 +920,7 @@ struct LateEntryParams {
 /// The master DB is in QuickEvent in Replica DB mode, the card is queued in the qxChangesFeed then,
 /// the feed record ID is returned.
 async fn push_read_card(app_state: &SharedAppState, event_id: EventId, card: ReadCard, user_id: Option<String>, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
-    match State::event_db_mode(app_state, event_id).await.map_err(anyhow_to_rpc_error)? {
+    match app_state.event_db_mode(event_id).await.map_err(anyhow_to_rpc_error)? {
         EventDbMode::Master => {
             let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
             let (_, current_stage) = EventConfig::load_stages(&qxsql).await.map_err(anyhow_to_rpc_error)?;
@@ -940,7 +936,7 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, card: Rea
                 change_id: None,
                 data: QxChangeData::ReadCard(card),
             };
-            let event = State::opened_event(app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+            let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
             let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
             let id = qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?;
             emit_feed_last_id_chng(client_cmd_tx, event_id, id);
@@ -990,7 +986,7 @@ async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId,
         change_id: params.change_id,
         data: QxChangeData::LateEntry(params.late_entry),
     };
-    let event = State::opened_event(app_state, event_id).await.map_err(anyhow_to_rpc_error)?;
+    let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
     let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
     let id = qefeed::append(&db, &update).await.map_err(anyhow_to_rpc_error)?;
     emit_feed_last_id_chng(client_cmd_tx, event_id, id);
@@ -1043,13 +1039,13 @@ async fn write_late_entry_change(qxsql: &LocalEventSqlApi, params: LateEntryPara
 /// The replay stops on a DB error, so the rest is applied next time.
 /// Returns the number of applied changes.
 pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: EventId, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<usize> {
-    let event = State::opened_event(app_state, event_id).await?;
+    let event = app_state.opened_event(event_id)?;
     // Concurrent replays would apply the same changes twice.
     let _replay = event.lock_feed_replay().await;
     let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
     let mut applied = 0;
     loop {
-        if State::event_db_mode(app_state, event_id).await? != EventDbMode::Master {
+        if app_state.event_db_mode(event_id).await? != EventDbMode::Master {
             return Ok(applied);
         }
         let updates = {

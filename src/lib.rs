@@ -6,7 +6,7 @@ use shvclient::clientapi::CallRpcMethodError;
 use shvclient::{ClientCommandSender, ClientEvent, ClientEventsReceiver};
 use shvclient::appnodes::{DotDeviceNode};
 use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
-use smol::{lock::RwLock, channel};
+use smol::channel;
 use futures::{select, FutureExt};
 
 use crate::appnode::AppNode;
@@ -102,12 +102,7 @@ pub async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     eventdb::init_schema_columns();
     let db_pool = create_app_db_connection().await?;
     let (shutdown_sender, shutdown_receiver) = channel::bounded(1);
-    let app_state = SharedAppState::new(RwLock::new(State {
-        db_pool,
-        open_events: Default::default(),
-        shutdown_sender: Some(shutdown_sender),
-        event_records: Default::default(),
-    }));
+    let app_state = SharedAppState::new(State::new(db_pool, Some(shutdown_sender)));
     let config = GLOBAL_CONFIG
         .get()
         .expect("Global config should be initialized");
@@ -131,12 +126,7 @@ pub async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
 /// Background app task is not started, this is intended for tests with mocked broker connection.
 pub async fn create_client(app_db_dir: &str) -> anyhow::Result<shvclient::Client<shvclient::client::Full>> {
     let db_pool = open_app_db(app_db_dir).await?;
-    let app_state = SharedAppState::new(RwLock::new(State {
-        db_pool,
-        open_events: Default::default(),
-        shutdown_sender: None,
-        event_records: Default::default(),
-    }));
+    let app_state = SharedAppState::new(State::new(db_pool, None));
     Ok(build_client(app_state))
 }
 

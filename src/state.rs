@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::{Arc, Mutex, MutexGuard}};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::mem::DropGuard;
 
@@ -22,7 +21,7 @@ use shvproto::{RpcValue};
 use shvproto::make_map;
 use shvrpc::rpc::ShvRI;
 use shvrpc::{RpcMessage, RpcMessageMetaTags};
-use smol::{lock::RwLock, channel};
+use smol::{lock::{RwLock, RwLockWriteGuard}, channel};
 
 use crate::eventctlnode::{METH_EVENT_DB_MODE, METH_EVENT_RECORD, METH_EVENT_IS_OPEN, replay_queued_changes};
 use crate::localdbsqlapi::LocalDbSqlApi;
@@ -38,29 +37,64 @@ use crate::rpcvalueext::RpcValueExt;
 
 pub type EventId = i64;
 
-pub type SharedAppState = Arc<RwLock<State>>;
+pub type SharedAppState = Arc<State>;
 
+/// The sync mutexes guard short critical sections only, their guards must never be held across `.await`.
+/// Spawned futures must be `Send`, so the compiler rejects a sync guard held across `.await` there.
 pub(crate) struct State {
     pub db_pool: async_sqlite::Pool,
-    pub open_events: BTreeMap<EventId, Arc<OpenEventCtl>>,
-    /// Cache of event records, it has its own lock, so it can be used without
-    /// the app state write lock, see [`State::event_record`].
-    pub event_records: Arc<smol::lock::Mutex<HashMap<EventId, Arc<RwLock<EventRecordWithToken>>>>>,
-    pub shutdown_sender: Option<channel::Sender<()>>,
+    /// Use it via the open event accessors, e.g. [`State::opened_event`].
+    open_events: Mutex<BTreeMap<EventId, Arc<OpenEventCtl>>>,
+    /// Serializes the event DB lifecycle. Held exclusively while an event DB is opened, closed
+    /// for replacement or replaced, and shared while an event DB file is read or the pushed DB file
+    /// is modified. It is held across `.await`, so it is async.
+    /// Do not take it while holding [`OpenEventCtl::use_db`] usage, see [`OpenEventCtl`].
+    lifecycle: RwLock<()>,
+    shutdown_sender: Mutex<Option<channel::Sender<()>>>,
+}
+
+/// Locks a sync mutex, a poisoned mutex is used anyway, the critical sections leave the data consistent.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl State {
-    pub async fn quit_app(&mut self, client_command_sender: ClientCommandSender) -> anyhow::Result<()> {
-        let event_ids: Vec<_> = self.open_events.keys().copied().collect();
-        for event_id in event_ids {
-            if let Err(e) = self.close_event_locked(event_id, client_command_sender.clone()).await {
+    pub fn new(db_pool: async_sqlite::Pool, shutdown_sender: Option<channel::Sender<()>>) -> Self {
+        Self {
+            db_pool,
+            open_events: Default::default(),
+            lifecycle: RwLock::new(()),
+            shutdown_sender: Mutex::new(shutdown_sender),
+        }
+    }
+
+    pub async fn quit_app(&self, client_command_sender: ClientCommandSender) -> anyhow::Result<()> {
+        // Held until the end, so no event can be opened meanwhile.
+        let lifecycle = self.lifecycle.write().await;
+        for event_id in self.open_event_ids() {
+            if let Err(e) = self.close_event_locked(&lifecycle, event_id, client_command_sender.clone()).await {
                 bail!("Failed to close event {}: {}", event_id, e);
             }
         }
-        if let Some(sender) = self.shutdown_sender.take() {
+        if let Some(sender) = lock(&self.shutdown_sender).take() {
             let _ = sender.try_send(());
         }
         Ok(())
+    }
+
+    /// Ids of open events, in ascending order.
+    pub fn open_event_ids(&self) -> Vec<EventId> {
+        lock(&self.open_events).keys().copied().collect()
+    }
+
+    /// Shared lifecycle lock, the event DB cannot be opened, closed for replacement nor replaced
+    /// while it is held, see [`State::lifecycle`].
+    pub async fn lock_lifecycle_shared(&self) -> smol::lock::RwLockReadGuard<'_, ()> {
+        self.lifecycle.read().await
+    }
+
+    pub fn is_event_open(&self, event_id: EventId) -> bool {
+        lock(&self.open_events).contains_key(&event_id)
     }
 
     pub async fn list_events(&self) -> anyhow::Result<Vec<EventListItem>> {
@@ -69,7 +103,6 @@ impl State {
         records.iter().map(EventListItem::from_record).collect()
     }
 
-    /// The app state lock is not held during the broker call.
     pub async fn create_event(app_state: &SharedAppState, owner: String, rpc_client: ClientCommandSender) -> anyhow::Result<(EventId, String)> {
         if owner.is_empty() {
             return Err(anyhow::anyhow!("Owner cannot be empty"));
@@ -87,17 +120,15 @@ impl State {
             config: QxEventConfig::default(),
         }.to_record();
         record.insert("api_token".to_string(), api_token.clone().into());
-        let db_pool = app_state.read().await.db_pool.clone();
-        let qxsql = LocalDbSqlApi::new(db_pool, rpc_client.clone());
+        let qxsql = LocalDbSqlApi::new(app_state.db_pool.clone(), rpc_client.clone());
         let event_id = qxsql.create_record_with_recchng("events", &record, Some(owner)).await?;
         let event_id = event_id.as_int().ok_or_else(|| anyhow!("Created event has non-integer id: {event_id}"))?;
         info!("Created event {event_id}");
         Ok((event_id, api_token))
     }
 
-    /// The app state lock is not held during the broker call.
     pub async fn update_event_record(app_state: &SharedAppState, event_id: EventId, mut record: EventRecordChange, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
-        let db_pool = app_state.read().await.db_pool.clone();
+        let db_pool = app_state.db_pool.clone();
         let orig_event_record = load_event_record_from_pool(&db_pool, event_id).await?;
         let new_db_mode = record.db_mode.take().filter(|&db_mode| db_mode != orig_event_record.db_mode);
         let rec = record.to_record();
@@ -105,9 +136,7 @@ impl State {
             false
         } else {
             let qxsql = LocalDbSqlApi::new(db_pool.clone(), rpc_client.clone());
-            let updated = qxsql.update_record_with_recchng("events", event_id.into(), &rec, None).await?;
-            Self::forget_event_record(app_state, event_id).await;
-            updated
+            qxsql.update_record_with_recchng("events", event_id.into(), &rec, None).await?
         };
         let db_mode_updated = match new_db_mode {
             Some(new_db_mode) => Self::set_event_db_mode(app_state, event_id, new_db_mode, rpc_client.clone()).await,
@@ -121,7 +150,7 @@ impl State {
     }
 
     pub async fn set_event_db_mode(app_state: &SharedAppState, event_id: EventId, db_mode: EventDbMode, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
-        let db_pool = app_state.read().await.db_pool.clone();
+        let db_pool = app_state.db_pool.clone();
         let EventRecordWithToken { record: orig_event_record, api_token } = load_event_from_pool(&db_pool, event_id).await?;
 
         // Update the broker mount point first, so a broker failure leaves the DB untouched.
@@ -137,14 +166,12 @@ impl State {
         record.insert("db_mode".to_string(), db_mode.as_record_value().into());
         let qxsql = LocalDbSqlApi::new(db_pool.clone(), rpc_client.clone());
         let result = qxsql.update_record_with_recchng("events", event_id.into(), &record, None).await;
-        Self::forget_event_record(app_state, event_id).await;
         if matches!(result, Ok(true)) {
             emit_event_db_mode_chng(&rpc_client, event_id, db_mode);
             emit_event_record_chng(&db_pool, &rpc_client, event_id).await;
             if orig_event_record.db_mode == EventDbMode::Replica && db_mode == EventDbMode::Master {
                 // A closed event replays them when it is opened.
-                let is_open = app_state.read().await.open_events.contains_key(&event_id);
-                if is_open {
+                if app_state.is_event_open(event_id) {
                     replay_queued_changes_logged(app_state, event_id, &rpc_client).await;
                 }
             }
@@ -172,10 +199,8 @@ impl State {
         Ok(())
     }
 
-    pub async fn opened_event_status(&self, event_id: EventId) -> anyhow::Result<EventStatus> {
-        let event = self.open_events.get(&event_id)
-            .ok_or_else(|| anyhow!("Invalid event id: {event_id}"))?
-            .clone();
+    pub fn opened_event_status(&self, event_id: EventId) -> anyhow::Result<EventStatus> {
+        let event = self.opened_event(event_id)?;
         Ok(EventStatus {
             master_db_mode: EventDbMode::ReadOnly,
             open_at: event.open_at.with_timezone(&Local).fixed_offset(),
@@ -183,45 +208,25 @@ impl State {
         })
     }
 
-    /// Cached event record with its API token, only the cache lock is held during the DB read on cache miss.
-    pub async fn event_record(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<Arc<RwLock<EventRecordWithToken>>> {
-        let (event_records, db_pool) = {
-            let state = app_state.read().await;
-            (state.event_records.clone(), state.db_pool.clone())
-        };
-        // Held across the DB read, so forget_event_record() called after a record update
-        // cannot interleave with a load of the old record and leave it cached.
-        let mut event_records = event_records.lock().await;
-        if let Some(record) = event_records.get(&event_id) {
-            return Ok(record.clone());
-        }
-        let record = Arc::new(RwLock::new(load_event_from_pool(&db_pool, event_id).await?));
-        event_records.insert(event_id, record.clone());
-        Ok(record)
+    /// Event record with its API token, read from the app DB.
+    pub async fn event_record(&self, event_id: EventId) -> anyhow::Result<EventRecordWithToken> {
+        load_event_from_pool(&self.db_pool, event_id).await
     }
 
-    pub async fn event_db_mode(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<EventDbMode> {
-        let record = Self::event_record(app_state, event_id).await?;
-        Ok(record.read().await.record.db_mode)
+    pub async fn event_db_mode(&self, event_id: EventId) -> anyhow::Result<EventDbMode> {
+        Ok(self.event_record(event_id).await?.record.db_mode)
     }
 
     /// The API token of the event, QuickEvent uses it to access the event.
-    pub async fn event_api_token(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<String> {
-        let record = Self::event_record(app_state, event_id).await?;
-        Ok(record.read().await.api_token.clone())
+    pub async fn event_api_token(&self, event_id: EventId) -> anyhow::Result<String> {
+        Ok(self.event_record(event_id).await?.api_token)
     }
 
-    /// The event, if it is open. The app state lock is released when this returns, it must not be held
-    /// during [`OpenEventCtl::use_db`] usage, see [`OpenEventCtl`].
-    pub async fn opened_event(app_state: &SharedAppState, event_id: EventId) -> anyhow::Result<Arc<OpenEventCtl>> {
-        app_state.read().await.open_events.get(&event_id)
+    /// The event, if it is open.
+    pub fn opened_event(&self, event_id: EventId) -> anyhow::Result<Arc<OpenEventCtl>> {
+        lock(&self.open_events).get(&event_id)
             .cloned()
             .ok_or_else(|| anyhow!("Event id: {event_id} is not open."))
-    }
-
-    async fn forget_event_record(app_state: &SharedAppState, event_id: EventId) {
-        let event_records = app_state.read().await.event_records.clone();
-        event_records.lock().await.remove(&event_id);
     }
 
     pub async fn load_event_record(&self, event_id: EventId) -> anyhow::Result<EventRecord> {
@@ -287,12 +292,11 @@ impl State {
             // An open SQLite pool would continue using the old database after the file
             // is replaced. Close it first, then install the new file atomically. The lock
             // is held until the file is replaced, so the event cannot be opened meanwhile.
-            let mut state = app_state.write().await;
+            let lifecycle = app_state.lifecycle.write().await;
             // Checked before closing, so missing file does not interrupt a running event.
             std::fs::metadata(new_db_file)
                 .map_err(|err| anyhow!("Cannot install event {event_id} database {new_db_file}: {err}"))?;
-            let was_open = state.open_events.contains_key(&event_id);
-            state.close_event_locked(event_id, client_command_sender.clone()).await?;
+            let was_open = app_state.close_event_locked(&lifecycle, event_id, client_command_sender.clone()).await?;
             // SQLite would replay WAL left over from the old database over the new one.
             for stale_file in [format!("{db_file}-wal"), format!("{db_file}-shm")] {
                 if let Err(err) = std::fs::remove_file(&stale_file) && err.kind() != std::io::ErrorKind::NotFound {
@@ -300,6 +304,7 @@ impl State {
                 }
             }
             std::fs::rename(new_db_file, &db_file)?;
+            drop(lifecycle);
             was_open
         };
 
@@ -317,8 +322,8 @@ impl State {
         let create_result: anyhow::Result<()> = {
             // The lock is held until the copy is done, so the event database cannot be
             // replaced, nor the event opened or closed meanwhile.
-            let state = app_state.read().await;
-            match state.open_events.get(&event_id).cloned() {
+            let _lifecycle = app_state.lock_lifecycle_shared().await;
+            match app_state.opened_event(event_id).ok() {
                 Some(event) => match event.use_db().await {
                     Ok(db) => backup_open_event_db(&db, event_id, &tmp_file).await,
                     Err(err) => Err(err),
@@ -354,10 +359,11 @@ impl State {
         result
     }
 
-    /// Close the event while the app state write lock is held by the caller,
+    /// Close the event while the lifecycle write lock is held by the caller,
     /// use it when the event must not be reopened before the lock is released.
-    pub async fn close_event_locked(&mut self, event_id: EventId, client_command_sender: ClientCommandSender) -> anyhow::Result<bool> {
-        match self.open_events.remove(&event_id) {
+    async fn close_event_locked(&self, _lifecycle: &RwLockWriteGuard<'_, ()>, event_id: EventId, client_command_sender: ClientCommandSender) -> anyhow::Result<bool> {
+        let event = lock(&self.open_events).remove(&event_id);
+        match event {
             Some(event) => {
                 close_unlinked_event(event_id, &event, &client_command_sender).await?;
                 Ok(true)
@@ -366,10 +372,9 @@ impl State {
         }
     }
 
-    /// The app state write lock is held only to remove the event from open events,
-    /// the DB is checkpointed and closed without it.
+    /// The event is removed from open events, then its DB is checkpointed and closed.
     pub async fn close_event(app_state: &SharedAppState, event_id: EventId, client_command_sender: ClientCommandSender) -> anyhow::Result<bool> {
-        let event = app_state.write().await.open_events.remove(&event_id);
+        let event = lock(&app_state.open_events).remove(&event_id);
         match event {
             Some(event) => {
                 close_unlinked_event(event_id, &event, &client_command_sender).await?;
@@ -381,7 +386,7 @@ impl State {
 
     pub async fn delete_event(app_state: &SharedAppState, event_id: EventId, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
         log::info!("Deleting event {}", event_id);
-        let db_pool = app_state.read().await.db_pool.clone();
+        let db_pool = app_state.db_pool.clone();
         // Load the record before closing the event, so a missing record does not leave it half deleted.
         let event = load_event_from_pool(&db_pool, event_id).await?;
         // Remove the broker mount point before the DB row, a broker failure aborts the deletion,
@@ -392,23 +397,18 @@ impl State {
         Self::close_event(app_state, event_id, rpc_client.clone()).await?;
         let qxsql = LocalDbSqlApi::new(db_pool, rpc_client);
         let was_deleted = qxsql.delete_record_with_recchng("events", event_id.into(), None).await?;
-        Self::forget_event_record(app_state, event_id).await;
         Ok(was_deleted)
     }
 
-    /// The app state write lock is held only to remove expired events from open events,
-    /// their DBs are checkpointed and closed without it.
+    /// Expired events are removed from open events, then their DBs are checkpointed and closed.
     pub async fn gc_expired_events(app_state: &SharedAppState, client_command_sender: ClientCommandSender) -> anyhow::Result<()> {
         let expired_events = {
-            let mut state = app_state.write().await;
             let now = chrono::Utc::now();
-            let expired_ids = state.open_events.iter()
-                .filter(|(_, event)| event.expires_at() < now)
-                .map(|(event_id, _)| *event_id)
-                .collect::<Vec<_>>();
-            expired_ids.into_iter()
-                .filter_map(|event_id| state.open_events.remove(&event_id).map(|event| (event_id, event)))
-                .collect::<Vec<_>>()
+            let mut open_events = lock(&app_state.open_events);
+            let (expired, alive) = std::mem::take(&mut *open_events).into_iter()
+                .partition::<BTreeMap<_, _>, _>(|(_, event)| event.expires_at() < now);
+            *open_events = alive;
+            expired
         };
         let mut result = Ok(());
         for (event_id, event) in expired_events {
@@ -421,9 +421,8 @@ impl State {
         result
     }
 
-    /// The app state lock is not held during the query.
     pub async fn api_token_to_event_id(app_state: &SharedAppState, api_token: &str) -> anyhow::Result<EventId> {
-        let db_pool = app_state.read().await.db_pool.clone();
+        let db_pool = app_state.db_pool.clone();
         let qxsql = LocalDbSqlApi::new_without_recchng(db_pool);
         let result = qxsql
             .query("SELECT id FROM events WHERE api_token = :api_token", Some(&record_from_slice(&[("api_token", api_token.into())])))
@@ -481,13 +480,13 @@ pub(crate) async fn open_event(app_state: SharedAppState, event_id: EventId, rpc
     let event_shv_path = event_api_shv_path(event_id);
     // The lock is held until the event is registered, so the DB file cannot be replaced by
     // commit_pushed_event_db after the pool is opened, nor can the event be opened twice.
-    let mut state = app_state.write().await;
-    if let Some(event) = state.open_events.get(&event_id).cloned() {
+    let lifecycle = app_state.lifecycle.write().await;
+    if let Ok(event) = app_state.opened_event(event_id) {
         event.touch();
         return Ok(event_shv_path);
     }
 
-    let event_record = state.load_event_record(event_id).await?;
+    let event_record = app_state.load_event_record(event_id).await?;
     let db_file = format!("{}/{event_id}/event.qbe", global_config().data_dir);
     let pool = migrate_event_db(&db_file, &event_record, rpc_client.clone()).await?;
     let qefeed_db = match open_qefeed_db(&qefeed_db_file(event_id)).await {
@@ -500,8 +499,8 @@ pub(crate) async fn open_event(app_state: SharedAppState, event_id: EventId, rpc
         }
     };
     let event = Arc::new(OpenEventCtl::new(pool, qefeed_db));
-    state.open_events.insert(event_id, event.clone());
-    drop(state);
+    lock(&app_state.open_events).insert(event_id, event);
+    drop(lifecycle);
 
     let message = RpcMessage::new_signal("event", "lsmod").with_param(true);
     rpc_client.send_message(message)
@@ -562,11 +561,11 @@ pub(crate) async fn remote_db_recchng_monitoring_task(app_state: SharedAppState,
             warn!("Received recchng signal on unexpected path: {:?}", message.shv_path());
             continue;
         };
-        if !app_state.read().await.open_events.contains_key(&event_id) {
+        if !app_state.is_event_open(event_id) {
             continue;
         }
         info!(target: "ApplyRecChng", "Received event {event_id} subscription message: {:?}", message.shv_path());
-        match State::event_db_mode(&app_state, event_id).await {
+        match app_state.event_db_mode(event_id).await {
             Ok(EventDbMode::Replica) => {}
             Ok(_) => continue,
             Err(err) => {
@@ -815,8 +814,8 @@ pub(crate) struct OpenEventCtl {
     /// Time of last DB use in Unix msec, the event expires after a period of inactivity.
     touched_at_ms: AtomicI64,
     /// Held shared for each DB use and exclusive while closing; the value is `true` once closed.
-    /// Do not take the app state lock while holding it: `install_event_db()` closes the event
-    /// under the app state write lock, so it would deadlock.
+    /// Do not take the app state lifecycle lock while holding it: `install_event_db()` closes
+    /// the event under the lifecycle write lock, so it would deadlock.
     usage: RwLock<bool>,
     /// Serializes replays of queued changes, see [`crate::eventctlnode::replay_queued_changes`].
     feed_replay: smol::lock::Mutex<()>,
