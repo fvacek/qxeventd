@@ -1785,6 +1785,35 @@ fn changes_queued_in_replica_mode_are_applied_in_master_mode() {
 }
 
 #[test]
+fn queued_change_failing_to_apply_does_not_block_replay() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_for_late_entries(&mut client).await;
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        let qxchanges_before = qxchanges_count(&mut client, event_id).await;
+        // the second pending change of the same run violates the qxchanges unique index when applied
+        let run_entry = r#"{"stage_id":2,"late_entry":{"kind":{"Update":{"runId":9}},"lastname":"Novak"}}"#;
+        update_late_entry(&mut client, event_id, run_entry, "eve@example.com").await.unwrap();
+        update_late_entry(&mut client, event_id, run_entry, "olga").await.unwrap();
+        update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
+
+        // the replay stops on the failing change, it is trimmed and lost, the following one is kept
+        set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
+        assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before + 1);
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(feed.as_list().len(), 1, "{}", feed.to_cpon());
+
+        // the next replay applies the rest
+        set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
+        set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
+        let rows = query_rows(&mut client, event_id, "SELECT foreign_table, foreign_id FROM qxchanges WHERE data_type = 'LateEntry' ORDER BY id").await;
+        assert_eq!(rows.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), [r#"["runs",9]"#, r#"["classes",6]"#]);
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
+    });
+}
+
+#[test]
 fn late_entries_queued_in_replica_mode_are_applied_when_closed_event_is_opened() {
     smol::block_on(async {
         let mut client = TestClient::new().await;

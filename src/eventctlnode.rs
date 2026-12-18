@@ -1035,8 +1035,14 @@ async fn write_late_entry_change(qxsql: &LocalEventSqlApi, params: LateEntryPara
 /// is in Master DB mode, QuickEvent is not the master anymore then. Late entry updates were
 /// authorized when they were queued, so they are applied as they are, read cards are written
 /// to the stage being run when they were pushed, see [`EventConfig::stage_at`].
-/// Applied changes are trimmed in the feed.
-/// The replay stops on a DB error, so the rest is applied next time.
+///
+/// Each change is trimmed in the feed before it is written to the event DB. The feed and the event
+/// DB are separate files, so a close or crash between the two cannot be made atomic: applying
+/// a change twice would duplicate a card or a new late entry, and a duplicated run late entry
+/// would violate the `qxchanges` unique index, which would stop each later replay. A change whose
+/// write fails after the trim is lost instead, it is logged with the error.
+///
+/// The replay stops on an error, so the rest is applied next time.
 /// Returns the number of applied changes.
 pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: EventId, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<usize> {
     let event = app_state.opened_event(event_id)?;
@@ -1057,10 +1063,16 @@ pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: 
         }
         for update in updates {
             let update_id = update.id;
+            // logged with the error, so a lost change can be applied manually
+            let lost = format!("it is trimmed and lost: {update:?}");
+            {
+                let db = event.use_qefeed_db().await?;
+                qefeed::trim_record(&db, update_id).await?;
+            }
             match update.data {
                 QxChangeData::LateEntry(late_entry) => {
                     let (Some(stage_id), Some(user_id)) = (update.stage_id, update.user_id) else {
-                        anyhow::bail!("Queued late entry update {update_id} of event {event_id} is missing its stage or user ID");
+                        anyhow::bail!("Queued late entry update {update_id} of event {event_id} is missing its stage or user ID, {lost}");
                     };
                     let params = LateEntryParams {
                         stage_id,
@@ -1069,18 +1081,18 @@ pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: 
                         issuer: None,
                     };
                     write_late_entry_change(&qxsql, params, user_id, update.created).await
-                        .map_err(|err| anyhow::anyhow!("Failed to apply queued late entry update {update_id} of event {event_id}: {err}"))?;
+                        .map_err(|err| anyhow::anyhow!("Failed to apply queued late entry update {update_id} of event {event_id}: {err}, {lost}"))?;
                 }
                 QxChangeData::ReadCard(card) => {
                     // the stage being run when the card was pushed, the current stage may have changed since
-                    let stage = EventConfig::load(&qxsql).await?.stage_at(update.created);
+                    let stage = EventConfig::load(&qxsql).await
+                        .map_err(|err| anyhow::anyhow!("Failed to load config of event {event_id}: {err}, {lost}"))?
+                        .stage_at(update.created);
                     write_read_card(&qxsql, &card, stage).await
-                        .map_err(|err| anyhow::anyhow!("Failed to write queued read card {update_id} of event {event_id}: {err}"))?;
+                        .map_err(|err| anyhow::anyhow!("Failed to write queued read card {update_id} of event {event_id}: {err}, {lost}"))?;
                 }
             }
             applied += 1;
-            let db = event.use_qefeed_db().await?;
-            qefeed::trim_record(&db, update_id).await?;
         }
     }
 }
