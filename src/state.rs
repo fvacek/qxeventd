@@ -46,9 +46,10 @@ pub(crate) struct State {
     /// Use it via the open event accessors, e.g. [`State::opened_event`].
     open_events: Mutex<BTreeMap<EventId, Arc<OpenEventCtl>>>,
     /// Serializes the event DB lifecycle. Held exclusively while an event DB is opened, closed
-    /// for replacement or replaced, and shared while an event DB file is read or the pushed DB file
-    /// is modified. It is held across `.await`, so it is async.
-    /// Do not take it while holding [`OpenEventCtl::use_db`] usage, see [`OpenEventCtl`].
+    /// for replacement or replaced, and shared while an event DB is closed, an event DB file is read
+    /// or the pushed DB file is modified. It is held across `.await`, so it is async.
+    /// Do not take it while holding [`OpenEventCtl::use_db`] usage, see [`OpenEventCtl`],
+    /// nor take it twice in one task, a queued writer would block the second read lock.
     lifecycle: RwLock<()>,
     shutdown_sender: Mutex<Option<channel::Sender<()>>>,
 }
@@ -373,7 +374,10 @@ impl State {
     }
 
     /// The event is removed from open events, then its DB is checkpointed and closed.
+    /// The shared lifecycle lock is held until the DB is closed, so the DB file cannot be
+    /// replaced nor reopened while the old pool still uses it.
     pub async fn close_event(app_state: &SharedAppState, event_id: EventId, client_command_sender: ClientCommandSender) -> anyhow::Result<bool> {
+        let _lifecycle = app_state.lock_lifecycle_shared().await;
         let event = lock(&app_state.open_events).remove(&event_id);
         match event {
             Some(event) => {
@@ -400,8 +404,10 @@ impl State {
         Ok(was_deleted)
     }
 
-    /// Expired events are removed from open events, then their DBs are checkpointed and closed.
+    /// Expired events are removed from open events, then their DBs are checkpointed and closed,
+    /// under the shared lifecycle lock like in [`State::close_event`].
     pub async fn gc_expired_events(app_state: &SharedAppState, client_command_sender: ClientCommandSender) -> anyhow::Result<()> {
+        let _lifecycle = app_state.lock_lifecycle_shared().await;
         let expired_events = {
             let now = chrono::Utc::now();
             let mut open_events = lock(&app_state.open_events);
@@ -859,6 +865,11 @@ impl OpenEventCtl {
     }
     /// Marks the event as used and returns the DB pool, which is kept open until the usage
     /// is dropped. Fails if the event has been closed meanwhile.
+    ///
+    /// Do not call it, nor [`OpenEventCtl::use_qefeed_db`], while holding another usage of the
+    /// event in the same task: the usage lock is write-preferring, a close queued between
+    /// the two would wait for the first usage, and the second usage for the close, a deadlock.
+    /// Do not take the app state lifecycle lock while holding a usage either.
     pub async fn use_db(&self) -> anyhow::Result<EventDbUsage<'_>> {
         let usage = self.usage.read().await;
         if *usage {
