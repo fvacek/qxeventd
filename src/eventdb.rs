@@ -45,6 +45,7 @@ pub async fn migrate_event_db(db_file: &str, event_data: &EventRecord, client_co
     if !db_file_exists {
         let config_entries = [
             ("event.name", event_data.name.clone()),
+            ("event.place", event_data.place.clone()),
             ("event.stageCount", event_data.stage_count.to_string()),
             ("event.date", event_data.date.clone()),
             ("event.time", event_data.time.clone()),
@@ -94,6 +95,7 @@ fn read_event_record_change(conn: &Connection) -> anyhow::Result<EventRecordChan
         .collect::<Result<HashMap<_, _>, _>>()?;
 
     change.name = config.get("event.name").cloned();
+    change.place = config.get("event.place").cloned();
     change.stage_count = config.get("event.stageCount").and_then(|v| v.parse::<i64>().ok());
     change.date = config.get("event.date").and_then(|v| normalize_date(v));
     change.time = config.get("event.time").and_then(|v| normalize_time(v));
@@ -364,10 +366,11 @@ mod tests {
         conn.execute_batch("
             CREATE TABLE config (id TEXT PRIMARY KEY, cvalue TEXT);
             INSERT INTO config (id, cvalue) VALUES
-                ('event.name', 'Foo'), ('event.stageCount', '2'), ('event.date', '2024-05-01');
+                ('event.name', 'Foo'), ('event.place', 'Brno'), ('event.stageCount', '2'), ('event.date', '2024-05-01');
         ").unwrap();
         let change = read_event_record_change(&conn).unwrap();
         assert_eq!(change.name.as_deref(), Some("Foo"));
+        assert_eq!(change.place.as_deref(), Some("Brno"));
         assert_eq!(change.stage_count, Some(2));
         // date and time are independent, a missing time does not drop the date
         assert_eq!(change.date.as_deref(), Some("2024-05-01"));

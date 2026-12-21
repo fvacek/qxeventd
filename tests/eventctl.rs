@@ -1497,15 +1497,15 @@ fn event_config_set_emits_recchng() {
         assert_eq!(res.as_str(), "Renamed again");
 
         // missing key is inserted
-        client.call(request(&config_path("place"), "set", r#""Prague""#, "fanda", AccessLevel::Write)).await.unwrap();
+        client.call(request(&config_path("country"), "set", r#""CZ""#, "fanda", AccessLevel::Write)).await.unwrap();
         let recchngs = take_recchng_signals(&mut client, event_id);
         assert_eq!(recchngs.len(), 1, "{recchngs:?}");
         let recchng = recchngs[0].as_map();
         assert_eq!(recchng["op"].as_str(), "Insert");
-        assert_eq!(recchng["id"].as_str(), "event.place", "{}", recchngs[0].to_cpon());
-        assert_eq!(recchng["record"].as_map()["id"].as_str(), "event.place");
-        let res = client.call(request(&config_path("place"), "get", "", "fanda", AccessLevel::Read)).await.unwrap();
-        assert_eq!(res.as_str(), "Prague");
+        assert_eq!(recchng["id"].as_str(), "event.country", "{}", recchngs[0].to_cpon());
+        assert_eq!(recchng["record"].as_map()["id"].as_str(), "event.country");
+        let res = client.call(request(&config_path("country"), "get", "", "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(res.as_str(), "CZ");
     });
 }
 

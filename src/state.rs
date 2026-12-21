@@ -100,7 +100,7 @@ impl State {
 
     pub async fn list_events(&self) -> anyhow::Result<Vec<EventListItem>> {
         let qxsql = LocalDbSqlApi::new_without_recchng(self.db_pool.clone());
-        let records = qxsql.list_records("events", Some(vec!["id", "name", "stage_count", "date", "time", "owner", "db_mode"]), None, None).await?;
+        let records = qxsql.list_records("events", Some(vec!["id", "name", "place", "stage_count", "date", "time", "owner", "db_mode"]), None, None).await?;
         records.iter().map(EventListItem::from_record).collect()
     }
 
@@ -114,6 +114,7 @@ impl State {
             id: 0,
             db_mode: EventDbMode::Archived,
             name: String::new(),
+            place: String::new(),
             date: default_event_date(),
             time: default_event_time(),
             owner: owner.clone(),
@@ -737,6 +738,9 @@ pub(crate) struct EventRecord {
     #[record_change(skip)]
     pub id: EventId,
     pub name: String,
+    /// `event.place` in the event DB config
+    #[serde(default)]
+    pub place: String,
     /// Local date of the event start `YYYY-MM-DD`, `event.date` in the event DB config
     pub date: String,
     /// Local time of the event start `HH:MM:SS`, `event.time` in the event DB config
@@ -769,6 +773,7 @@ fn string_field(value: &DbValue) -> Option<String> {
 pub(crate) struct EventListItem {
     pub id: EventId,
     pub name: String,
+    pub place: String,
     pub stage_count: i64,
     pub date: String,
     pub time: String,
@@ -782,6 +787,7 @@ impl EventListItem {
         Ok(Self {
             id: get_field("id")?.to_int().ok_or_else(|| anyhow!("Event id is not an integer"))?,
             name: get_field("name")?.as_str().unwrap_or_default().to_string(),
+            place: get_field("place")?.as_str().unwrap_or_default().to_string(),
             stage_count: get_field("stage_count")?.to_int().unwrap_or(default_stage_count()),
             date: string_field(get_field("date")?).unwrap_or_else(default_event_date),
             time: string_field(get_field("time")?).unwrap_or_else(default_event_time),
@@ -797,6 +803,7 @@ impl EventRecordWithToken {
         let record = EventRecord {
             id: get_field("id")?.to_int().ok_or_else(|| anyhow!("Event id is not an integer"))?,
             name: get_field("name")?.as_str().unwrap_or_default().to_string(),
+            place: get_field("place")?.as_str().unwrap_or_default().to_string(),
             date: string_field(get_field("date")?).unwrap_or_else(default_event_date),
             time: string_field(get_field("time")?).unwrap_or_else(default_event_time),
             stage_count: get_field("stage_count")?.to_int().unwrap_or(default_stage_count()),
