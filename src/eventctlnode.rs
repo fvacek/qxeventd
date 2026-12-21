@@ -22,7 +22,7 @@ use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, upd
 use crate::qe::EventConfig;
 use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, SiMillis, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
-use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pulled_event_db_file, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
+use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
 
 
 #[derive(Debug)]
@@ -143,7 +143,8 @@ struct ListEventsResult {
 /// | `eventctl/<id>/config/**` | `get`                                                     | ✓            | ✓              | ✓         | ✓                    | ✓       |
 /// | `eventctl/<id>/config/**` | `set` (Master DB mode only)                               | ✓            | ✓              | Write     | Write                | Write   |
 /// | `eventctl/<id>/pushDb` | `stat`, `size`, `crc`, `sha1`, `read`, `write`, `truncate`, `append`, `commit` | ✓            | ✓ | Service | Service              | Service |
-/// | `eventctl/<id>/pullDb` | `stat`, `size`, `crc`, `sha1`, `read`, `snapshot`            | ✓            | ✓              | ✓         | Service              | Service |
+/// | `eventctl/<id>/pullDb` | `stat`, `size`, `crc`, `sha1`, `read`, `snapshot`            | ✓            | ✓              | ✓         | ✓                    | Service |
+/// | `eventctl/<id>/pullDb` | `snapshotNow`                                                | ✓            | ✓              | Service   | Service              | Service |
 /// | `eventctl/<id>/qxChangesFeed` | `lastId`, `count`, `read`, `trim`                     | ✓            | ✓              | Service   | Service              | Service |
 ///
 /// ¹ Only the caller's own pending late entries can be changed.
@@ -165,7 +166,8 @@ pub(crate) enum EventRole {
     ApiTokenHolder,
     /// An `Organizer` member with their user ID, can write to the event DB and manage late entries.
     Organizer(String),
-    /// A user logged in with `email`, can make late entries and change own pending ones.
+    /// A user logged in with `email`, can make late entries and change own pending ones,
+    /// and download the event DB.
     LoggedInCompetitor(String),
     /// Anybody else (anonymous user), cannot make late entries.
     Other,
@@ -283,6 +285,13 @@ pub(crate) async fn escalate_event_owner_rights(rq: &RpcMessage, app_state: Shar
 pub(crate) async fn escalate_owner_or_api_token_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
     let role = method_caller_role(rq, &app_state, event_id, &method_name, methods).await;
     owner_or_api_token_method_rights(&method_name, methods, role)
+}
+
+/// Like [`escalate_event_owner_rights`], but any logged-in user has the same rights as organizers.
+async fn escalate_logged_in_user_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
+    let role = method_caller_role(rq, &app_state, event_id, &method_name, methods).await;
+    let role = role.map(|role| if let EventRole::LoggedInCompetitor(user_id) = role { EventRole::Organizer(user_id) } else { role });
+    method_access_level_for_role(&method_name, methods, role)
 }
 
 /// Rights to call an owner-only method: API token holders and organizers count as anybody else, so only the owner
@@ -805,41 +814,96 @@ pub(crate) async fn request_handler(
         }
         EventCtlNode::PullEventDbFileNode(event_id) => {
             const METH_PULL_DB_SNAPSHOT: &str = "snapshot";
+            const METH_PULL_DB_SNAPSHOT_NOW: &str = "snapshotNow";
+            /// Fields added to the standard file node stat, which uses keys up to 6
+            const STAT_SNAPSHOT_AGE_MSEC: i32 = 7;
+            const STAT_SNAPSHOT_GENERATION: i32 = 8;
             const PULL_EVENT_DB_FILE_NODE_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR, META_METHOD_LS, META_FILE_STAT, META_FILE_SIZE, META_FILE_CRC, META_FILE_SHA1, META_FILE_READ,
+                META_METHOD_DIR, META_METHOD_LS,
                 MetaMethod::new_static(
-                    METH_PULL_DB_SNAPSHOT, Flags::UserIDRequired, AccessLevel::Service, "n", "n", &[], "",
+                    filenode::METH_STAT, filenode::USER_ID_GETTER, AccessLevel::Service, "n", filenode::STAT_RESULT, &[],
+                    "Standard file stat with the snapshot age in msec (key 7) and generation (key 8)",
+                ),
+                META_FILE_SIZE, META_FILE_CRC, META_FILE_SHA1,
+                MetaMethod::new_static(
+                    filenode::METH_READ, filenode::USER_ID_LARGE_RESULT, AccessLevel::Service,
+                    "[i(0,):offset,i(0,):size,i:generation]", filenode::READ_RESULT, &[],
+                    "Fails if the snapshot is not of the given generation, see the snapshot method",
+                ),
+                MetaMethod::new_static(
+                    METH_PULL_DB_SNAPSHOT, Flags::UserIDRequired, AccessLevel::Service, "n", "i", &[],
+                    "Creates DB snapshot, or postpones expiration of the existing one. Returns its generation. The snapshot expires when it is not used for 30 sec.",
+                ),
+                MetaMethod::new_static(
+                    METH_PULL_DB_SNAPSHOT_NOW, Flags::UserIDRequired, AccessLevel::Service, "n", "i", &[],
+                    "Creates new DB snapshot even if the existing one is being used. Returns its generation.",
                 ),
             ];
             let methods = PULL_EVENT_DB_FILE_NODE_METHODS;
+            let mut rq = rq;
+            let generation = take_read_generation(&mut rq);
             match Method::from_request(&rq) {
                 Method::Dir(dir) => dir.resolve(methods),
                 Method::Ls(ls) => ls.resolve(methods, async move || Ok(vec![])),
                 Method::Other(m) => {
                     let method = m.method();
-                    let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods);
+                    if method == METH_PULL_DB_SNAPSHOT_NOW {
+                        let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods).await;
+                        return m.resolve(rights, async move || {
+                            State::snapshot_event_db_now(app_state, event_id).await
+                                .map(RpcValue::from)
+                                .map_err(anyhow_to_rpc_error)
+                        });
+                    }
+                    let rights = escalate_logged_in_user_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods);
+                    let generation = match generation {
+                        Ok(generation) => generation,
+                        // with the caller's rights, so they get this error instead of a denied permission
+                        Err(err) => return m.resolve(rights.await, async move || Err::<RpcValue, _>(anyhow_to_rpc_error(err))),
+                    };
                     if method == METH_PULL_DB_SNAPSHOT {
                         return m.resolve(rights.await, async move || {
                             State::snapshot_event_db(app_state, event_id).await
-                                .map_err(anyhow_to_rpc_error)?;
-                            Ok(RpcValue::null())
+                                .map(RpcValue::from)
+                                .map_err(anyhow_to_rpc_error)
                         });
                     }
                     filenode::resolve_op(&m, &rq, methods, rights, async move |op| {
-                        let file = pulled_event_db_file(event_id);
-                        smol::unblock(move || {
-                            let path = std::path::Path::new(&file);
-                            // an empty file would look like a successfully downloaded empty database
-                            if !path.exists() {
-                                anyhow::bail!("Event {event_id} DB snapshot does not exist, call {METH_PULL_DB_SNAPSHOT} first");
-                            }
-                            op.execute(path)
-                        }).await
+                        let event_snapshot = app_state.event_db_snapshot(event_id);
+                        let now = std::time::Instant::now();
+                        // held until the operation is done, so the file cannot be replaced meanwhile
+                        let snapshot = event_snapshot.read(now, generation).await?;
+                        let is_stat = matches!(op, filenode::FileOp::Stat);
+                        let file = snapshot.file.clone();
+                        let result = smol::unblock(move || op.execute(std::path::Path::new(&file))).await?;
+                        if !is_stat {
+                            return Ok(result);
+                        }
+                        let mut stat = result.as_imap().clone();
+                        stat.insert(STAT_SNAPSHOT_AGE_MSEC, (snapshot.age(now).as_millis() as i64).into());
+                        stat.insert(STAT_SNAPSHOT_GENERATION, snapshot.generation.into());
+                        Ok(stat.into())
                     }).await
                 }
             }
         }
     }
+}
+
+/// Takes the generation out of the `[offset, size, generation]` param of the pullDb read method,
+/// so the standard file node param is left. `None` for other methods.
+fn take_read_generation(rq: &mut RpcMessage) -> anyhow::Result<Option<i64>> {
+    if rq.method() != Some(filenode::METH_READ) {
+        return Ok(None);
+    }
+    let param = rq.param().unwrap_or_default();
+    let [offset, size, generation] = param.as_list().as_slice() else {
+        anyhow::bail!("Invalid read param, [offset, size, generation] expected, got: {}", param.to_cpon());
+    };
+    let generation = i64::try_from(generation).map_err(|e| anyhow::anyhow!("Invalid read generation: {e}"))?;
+    let standard_param = RpcValue::from(vec![offset.clone(), size.clone()]);
+    rq.set_param(standard_param);
+    Ok(Some(generation))
 }
 
 /// Handles a request of the event qefeed DB record log node.
@@ -1195,18 +1259,19 @@ mod tests {
     fn event_record_rpc_types() {
         assert_eq!(
             EventRecord::RPC_TYPE_STR,
-            "{i:id,s:name,s:date,s:time,i:stage_count,s:owner,{{s[Organizer,Banned]}:members}:config,s[Archived,ReadOnly,Master,Replica]:db_mode}"
+            "{i:id,s:name,s:place,s:date,s:time,i:stage_count,s:owner,{{s[Organizer,Banned]}:members}:config,s[Archived,ReadOnly,Master,Replica]:db_mode}"
         );
         assert_eq!(
             UpdateEventRecordParams::RPC_TYPE_STR,
-            "{i:event_id,{s|n:name,s|n:date,s|n:time,i|n:stage_count,s|n:owner,{{s[Organizer,Banned]}:members}|n:config,s[Archived,ReadOnly,Master,Replica]|n:db_mode}:change}"
+            "{i:event_id,{s|n:name,s|n:place,s|n:date,s|n:time,i|n:stage_count,s|n:owner,{{s[Organizer,Banned]}:members}|n:config,s[Archived,ReadOnly,Master,Replica]|n:db_mode}:change}"
         );
         assert_eq!(EventDbMode::RPC_TYPE_STR, "s[Archived,ReadOnly,Master,Replica]");
-        assert_eq!(ListEventsResult::RPC_TYPE_STR, "[{i:id,s:name,i:stage_count,s:date,s:time,s:owner,s[Archived,ReadOnly,Master,Replica]:db_mode}]");
+        assert_eq!(ListEventsResult::RPC_TYPE_STR, "[{i:id,s:name,s:place,i:stage_count,s:date,s:time,s:owner,s[Archived,ReadOnly,Master,Replica]:db_mode}]");
 
         let record = EventRecord {
             id: 1,
             name: "ev".into(),
+            place: "Brno".into(),
             date: "2026-10-31".into(),
             time: "10:00:00".into(),
             stage_count: 2,

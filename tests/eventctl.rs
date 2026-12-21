@@ -727,9 +727,10 @@ async fn pull_db_read_all(client: &mut TestClient, event_id: i64) -> Vec<u8> {
 
 /// Download the snapshot in chunks, as it is served by the file node
 async fn pull_db_read_compressed(client: &mut TestClient, event_id: i64) -> Vec<u8> {
+    let generation = pull_db_call(client, event_id, "stat", "").await.unwrap().as_imap()[&8].as_int();
     let mut data = Vec::new();
     loop {
-        let param = format!("[{},1000]", data.len());
+        let param = format!("[{},1000,{generation}]", data.len());
         let chunk = pull_db_call(client, event_id, "read", &param).await.unwrap();
         if chunk.as_blob().is_empty() {
             return data;
@@ -781,7 +782,7 @@ fn pull_db_requires_snapshot() {
         let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
         write_event_db(event_id, b"database");
 
-        for (method, param) in [("stat", ""), ("size", ""), ("crc", ""), ("sha1", ""), ("read", "[0,10]")] {
+        for (method, param) in [("stat", ""), ("size", ""), ("crc", ""), ("sha1", ""), ("read", "[0,10,1]")] {
             pull_db_call(&mut client, event_id, method, param).await.expect_err(method);
         }
     });
@@ -819,8 +820,74 @@ fn pull_db_snapshot_is_stable_until_refreshed() {
         write_event_db(event_id, b"new");
         assert_eq!(pull_db_read_all(&mut client, event_id).await, b"123456789");
 
-        pull_db_call(&mut client, event_id, "snapshot", "").await.unwrap();
+        pull_db_snapshot_now(&mut client, event_id).await;
         assert_eq!(pull_db_read_all(&mut client, event_id).await, b"new");
+    });
+}
+
+async fn pull_db_snapshot_now(client: &mut TestClient, event_id: i64) -> i64 {
+    pull_db_call(client, event_id, "snapshotNow", "").await.unwrap().as_int()
+}
+
+#[test]
+fn pull_db_snapshot_generations() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        write_event_db(event_id, b"old");
+        let old = pull_db_call(&mut client, event_id, "snapshot", "").await.unwrap().as_int();
+
+        let stat = pull_db_call(&mut client, event_id, "stat", "").await.unwrap();
+        assert!((0..30_000).contains(&stat.as_imap()[&7].as_int()), "{}", stat.to_cpon());
+        assert_eq!(stat.as_imap()[&8].as_int(), old);
+
+        write_event_db(event_id, b"new");
+        assert_eq!(pull_db_call(&mut client, event_id, "snapshot", "").await.unwrap().as_int(), old);
+        let read = |generation: i64| format!("[0,1000,{generation}]");
+        let data = pull_db_call(&mut client, event_id, "read", &read(old)).await.unwrap();
+        assert_eq!(decompress(data.as_blob()), b"old");
+
+        // organizer members and other users cannot replace a snapshot being downloaded
+        update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.unwrap();
+        for user in ["olga", "eve@example.com", "eve"] {
+            assert_permission_denied(client.call(pull_db_request(event_id, "snapshotNow", "", user, AccessLevel::Read)).await);
+        }
+        client.call(with_api_token(pull_db_request(event_id, "snapshotNow", "", "eve", AccessLevel::Read), &api_token)).await
+            .expect("api token holder can create snapshot");
+        client.call(pull_db_request(event_id, "snapshotNow", "", "admin", AccessLevel::Service)).await
+            .expect("service user can create snapshot");
+        let new = pull_db_snapshot_now(&mut client, event_id).await;
+        assert!(new > old);
+        assert_error_contains(pull_db_call(&mut client, event_id, "read", &read(old)).await, "was replaced");
+        let data = pull_db_call(&mut client, event_id, "read", &read(new)).await.unwrap();
+        assert_eq!(decompress(data.as_blob()), b"new");
+        // the generation is required
+        assert_error_contains(pull_db_call(&mut client, event_id, "read", "[0,1000]").await, "generation] expected");
+        pull_db_call(&mut client, event_id, "read", r#"[0,1000,"x"]"#).await.expect_err("invalid generation");
+    });
+}
+
+#[test]
+fn push_db_commit_invalidates_pull_db_snapshot() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        write_event_db(event_id, b"old");
+        pull_db_call(&mut client, event_id, "snapshot", "").await.unwrap();
+
+        let ((), db_image) = with_event_db_image(b"", |conn| {
+            conn.execute_batch(&format!("
+                CREATE TABLE config (id TEXT PRIMARY KEY, cvalue TEXT);
+                INSERT INTO config (id, cvalue) VALUES ('db.version', '{LATEST_EVENT_DB_VERSION}'), ('event.name', 'Pushed');
+            ")).unwrap();
+        });
+        push_db_call(&mut client, event_id, "write", chunk(0, &compress(&db_image))).await.unwrap();
+        push_db_call(&mut client, event_id, "commit", sha1_of(&db_image)).await.unwrap();
+
+        assert_error_contains(pull_db_call(&mut client, event_id, "read", "[0,10,1]").await, "does not exist");
+        let data = pull_event_db(&mut client, event_id).await;
+        let (name, _) = with_event_db_image(&data, |conn| read_config(conn, "event.name"));
+        assert_eq!(name, "Pushed");
     });
 }
 
@@ -949,22 +1016,34 @@ fn pull_db_access_rights() {
         let mut client = TestClient::new().await;
         let (event_id, api_token) = create_event_with_own_db(&mut client, "fanda").await;
         write_event_db(event_id, b"database");
-        pull_db_call(&mut client, event_id, "snapshot", "").await.unwrap();
+        let generation = pull_db_call(&mut client, event_id, "snapshot", "").await.unwrap().as_int();
+        let read_param = format!("[0,1,{generation}]");
+        let read_param = read_param.as_str();
 
-        // stranger with Read access is not allowed
-        for (method, param) in [("stat", ""), ("size", ""), ("crc", ""), ("sha1", ""), ("read", "[0,1]"), ("snapshot", "")] {
+        let members = r#"{"members":{"olga":"Organizer","banned@example.com":"Banned"}}"#;
+        update_event_record(&mut client, event_id, &format!(r#"{{"config":{members}}}"#), "fanda").await.unwrap();
+
+        for (method, param) in [("stat", ""), ("size", ""), ("crc", ""), ("sha1", ""), ("read", read_param), ("snapshot", "")] {
+            // anonymous user with Read access is not allowed, neither is a banned one
             assert_permission_denied(client.call(pull_db_request(event_id, method, param, "eve", AccessLevel::Read)).await);
+            client.call(pull_db_request(event_id, method, param, "banned@example.com", AccessLevel::Read)).await
+                .expect_err("banned user cannot download");
+            // organizer member and any logged-in user are
+            for user in ["olga", "eve@example.com"] {
+                client.call(pull_db_request(event_id, method, param, user, AccessLevel::Read)).await
+                    .unwrap_or_else(|err| panic!("{user} can call {method}: {err}"));
+            }
         }
 
         // neither is one with invalid api token, the method is not even resolved then
-        client.call(with_api_token(pull_db_request(event_id, "read", "[0,1]", "eve", AccessLevel::Read), "invalid")).await
+        client.call(with_api_token(pull_db_request(event_id, "read", read_param, "eve", AccessLevel::Read), "invalid")).await
             .expect_err("invalid api token cannot download");
 
         // stranger with valid api token is
-        client.call(with_api_token(pull_db_request(event_id, "read", "[0,1]", "eve", AccessLevel::Read), &api_token)).await
+        client.call(with_api_token(pull_db_request(event_id, "read", read_param, "eve", AccessLevel::Read), &api_token)).await
             .expect("api token holder can download");
         // user with Service access is
-        client.call(pull_db_request(event_id, "read", "[0,1]", "admin", AccessLevel::Service)).await
+        client.call(pull_db_request(event_id, "read", read_param, "admin", AccessLevel::Service)).await
             .expect("service user can download");
     });
 }
@@ -1497,15 +1576,15 @@ fn event_config_set_emits_recchng() {
         assert_eq!(res.as_str(), "Renamed again");
 
         // missing key is inserted
-        client.call(request(&config_path("place"), "set", r#""Prague""#, "fanda", AccessLevel::Write)).await.unwrap();
+        client.call(request(&config_path("country"), "set", r#""CZ""#, "fanda", AccessLevel::Write)).await.unwrap();
         let recchngs = take_recchng_signals(&mut client, event_id);
         assert_eq!(recchngs.len(), 1, "{recchngs:?}");
         let recchng = recchngs[0].as_map();
         assert_eq!(recchng["op"].as_str(), "Insert");
-        assert_eq!(recchng["id"].as_str(), "event.place", "{}", recchngs[0].to_cpon());
-        assert_eq!(recchng["record"].as_map()["id"].as_str(), "event.place");
-        let res = client.call(request(&config_path("place"), "get", "", "fanda", AccessLevel::Read)).await.unwrap();
-        assert_eq!(res.as_str(), "Prague");
+        assert_eq!(recchng["id"].as_str(), "event.country", "{}", recchngs[0].to_cpon());
+        assert_eq!(recchng["record"].as_map()["id"].as_str(), "event.country");
+        let res = client.call(request(&config_path("country"), "get", "", "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(res.as_str(), "CZ");
     });
 }
 

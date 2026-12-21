@@ -32,6 +32,9 @@ const MIGRATION_ARRAY: &[M] = &[
         "ALTER TABLE events ADD COLUMN time TEXT;
          UPDATE events SET date = substr(date, 1, 10), time = substr(date, 12, 8) WHERE length(date) >= 19;",
     ),
+    M::up(
+        "ALTER TABLE events ADD COLUMN place TEXT",
+    ),
 ];
 const APP_DB_MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_ARRAY);
 
@@ -79,7 +82,8 @@ mod tests {
     #[test]
     fn event_date_is_split_to_date_and_time() {
         let mut conn = Connection::open_in_memory().unwrap();
-        APP_DB_MIGRATIONS.to_version(&mut conn, MIGRATION_ARRAY.len() - 1).unwrap();
+        // the version before the date split migration
+        APP_DB_MIGRATIONS.to_version(&mut conn, 6).unwrap();
         conn.execute_batch("
             INSERT INTO events (api_token, name, date, owner) VALUES
                 ('t1', 'a', '2026-10-31T10:05:07.123+01:00', 'o'),

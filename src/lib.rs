@@ -28,6 +28,7 @@ mod eventsqlapi;
 mod appnode;
 mod eventctlnode;
 mod eventdb;
+mod dbsnapshot;
 mod filenode;
 mod qxchange;
 mod runchange;
@@ -100,6 +101,7 @@ pub fn set_global_config(config: Config) {
 /// Run qxeventd, connects to broker specified in global config.
 pub async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     eventdb::init_schema_columns();
+    state::remove_stale_event_db_snapshots();
     let db_pool = create_app_db_connection().await?;
     let (shutdown_sender, shutdown_receiver) = channel::bounded(1);
     let app_state = SharedAppState::new(State::new(db_pool, Some(shutdown_sender)));
@@ -178,6 +180,7 @@ async fn app_task(
             _ = futures_time::task::sleep(futures_time::time::Duration::from_secs(60)).fuse() => { }
 
         }
+        app_state.gc_event_db_snapshots().await;
         if is_connected {
             let _ = State::gc_expired_events(&app_state, client_cmd_tx2.clone()).await;
         }
