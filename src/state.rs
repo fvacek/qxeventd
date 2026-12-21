@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::{Arc, Mutex, MutexGuard}};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::mem::DropGuard;
+use std::time::Instant;
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -24,6 +25,7 @@ use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use smol::{lock::{RwLock, RwLockWriteGuard}, channel};
 
 use crate::eventctlnode::{METH_EVENT_DB_MODE, METH_EVENT_RECORD, METH_EVENT_IS_OPEN, replay_queued_changes};
+use crate::dbsnapshot::{DbSnapshots, SnapshotSlot, remove_stale_snapshot_files};
 use crate::localdbsqlapi::LocalDbSqlApi;
 use crate::eventdb::{import_event_db_file, migrate_event_db};
 use crate::eventsqlapi::LocalEventSqlApi;
@@ -51,11 +53,12 @@ pub(crate) struct State {
     /// Do not take it while holding [`OpenEventCtl::use_db`] usage, see [`OpenEventCtl`],
     /// nor take it twice in one task, a queued writer would block the second read lock.
     lifecycle: RwLock<()>,
+    db_snapshots: DbSnapshots,
     shutdown_sender: Mutex<Option<channel::Sender<()>>>,
 }
 
 /// Locks a sync mutex, a poisoned mutex is used anyway, the critical sections leave the data consistent.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -65,6 +68,7 @@ impl State {
             db_pool,
             open_events: Default::default(),
             lifecycle: RwLock::new(()),
+            db_snapshots: Default::default(),
             shutdown_sender: Mutex::new(shutdown_sender),
         }
     }
@@ -309,6 +313,7 @@ impl State {
             drop(lifecycle);
             was_open
         };
+        app_state.db_snapshots.event(event_id).invalidate().await;
 
         if was_open {
             open_event(app_state, event_id, client_command_sender).await?;
@@ -316,9 +321,37 @@ impl State {
         Ok(())
     }
 
+    /// Creates the event DB snapshot served by the pullDb file node, or reuses the one still used by
+    /// somebody and postpones its expiration, @returns its generation.
+    pub async fn snapshot_event_db(app_state: SharedAppState, event_id: EventId) -> anyhow::Result<i64> {
+        let snapshot = app_state.db_snapshots.event(event_id);
+        let mut last_generation = snapshot.lock_create().await;
+        if let Some(generation) = snapshot.generation(Instant::now()).await {
+            return Ok(generation);
+        }
+        Self::create_event_db_snapshot(&app_state, event_id, &snapshot, &mut last_generation).await
+    }
+
+    /// Creates a new generation of the event DB snapshot, even if the current one is being downloaded.
+    pub async fn snapshot_event_db_now(app_state: SharedAppState, event_id: EventId) -> anyhow::Result<i64> {
+        let snapshot = app_state.db_snapshots.event(event_id);
+        let mut last_generation = snapshot.lock_create().await;
+        Self::create_event_db_snapshot(&app_state, event_id, &snapshot, &mut last_generation).await
+    }
+
+    pub fn event_db_snapshot(&self, event_id: EventId) -> Arc<SnapshotSlot> {
+        self.db_snapshots.event(event_id)
+    }
+
+    /// Delete the event DB snapshots nobody uses anymore.
+    pub async fn gc_event_db_snapshots(&self) {
+        self.db_snapshots.remove_expired(Instant::now()).await;
+    }
+
     /// Create the zlib compressed file served by the pullDb file node, it replaces the previous
-    /// one atomically.
-    pub async fn snapshot_event_db(app_state: SharedAppState, event_id: EventId) -> anyhow::Result<()> {
+    /// one atomically. `last_generation` comes from [`SnapshotSlot::lock_create`].
+    async fn create_event_db_snapshot(app_state: &SharedAppState, event_id: EventId, snapshot: &SnapshotSlot, last_generation: &mut i64) -> anyhow::Result<i64> {
+        let created = Instant::now();
         let snapshot_file = pulled_event_db_file(event_id);
         let tmp_file = format!("{snapshot_file}.tmp-{:016x}", rand::random::<u64>());
         let create_result: anyhow::Result<()> = {
@@ -348,10 +381,13 @@ impl State {
                 smol::unblock(move || {
                     deflate_file(&tmp_file, &compressed_tmp_file)
                         .map_err(|e| anyhow!("Failed to compress event {event_id} DB: {e}"))?;
-                    std::fs::rename(&compressed_tmp_file, &snapshot_file)?;
                     Ok(())
                 }).await
             }
+            Err(err) => Err(err),
+        };
+        let result = match result {
+            Ok(()) => snapshot.install(last_generation, &compressed_tmp_file, snapshot_file, created).await,
             Err(err) => Err(err),
         };
         let _ = std::fs::remove_file(&tmp_file);
@@ -940,9 +976,14 @@ pub fn pushed_event_db_file(event_id: EventId) -> String {
     format!("{}.pushdb", event_db_file(event_id))
 }
 
-/// Zlib compressed snapshot served by the pullDb file node
-pub fn pulled_event_db_file(event_id: EventId) -> String {
+/// Zlib compressed snapshot served by the pullDb file node, see [`crate::dbsnapshot`]
+fn pulled_event_db_file(event_id: EventId) -> String {
     format!("{}.pulldb", event_db_file(event_id))
+}
+
+/// Delete snapshots of the previous run, their generation and age are not known anymore.
+pub(crate) fn remove_stale_event_db_snapshots() {
+    remove_stale_snapshot_files(global_config().data_dir.as_ref(), "event.qbe.pulldb");
 }
 
 pub(crate) const SIG_EVENT_DB_MODE_CHNG: &str = "eventDbModeChng";
