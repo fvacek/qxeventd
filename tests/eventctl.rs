@@ -168,7 +168,7 @@ fn only_owner_can_edit_event() {
 
         let res = event_record(&mut client, event_id, "fanda").await.unwrap();
         assert_eq!(res.as_map()["name"].as_str(), "Cup");
-        assert_eq!(res.as_map()["db_mode"].as_str(), "Archived");
+        assert_eq!(res.as_map()["db_mode"].as_str(), "Master");
 
         // the API token holder (QuickEvent) can change the DB mode
         client.call(with_api_token(set_db_mode("qe"), &api_token)).await.expect("API token holder sets DB mode");
@@ -332,7 +332,7 @@ fn list_events_returns_typed_items() {
         assert_eq!(event["id"].as_int(), event_id);
         assert_eq!(event["owner"].as_str(), "fanda");
         assert_eq!(event["stage_count"].as_int(), 1);
-        assert_eq!(event["db_mode"].as_str(), "Archived");
+        assert_eq!(event["db_mode"].as_str(), "Master");
         assert!(chrono::NaiveDate::parse_from_str(event["date"].as_str(), "%Y-%m-%d").is_ok(), "{}", res.to_cpon());
         assert_eq!(event["time"].as_str(), "00:00:00", "{}", res.to_cpon());
         assert!(!event.contains_key("api_token"));
@@ -1294,10 +1294,10 @@ fn event_record_change_emits_event_record_chng() {
         assert!(take_event_record_chng_signals(&mut client, event_id).is_empty());
 
         // DB mode is a part of the event data
-        update_event_record(&mut client, event_id, r#"{"db_mode":"Master"}"#, "fanda").await.expect("owner sets DB mode");
+        update_event_record(&mut client, event_id, r#"{"db_mode":"Archived"}"#, "fanda").await.expect("owner sets DB mode");
         let signals = take_event_record_chng_signals(&mut client, event_id);
         assert_eq!(signals.len(), 1);
-        assert_eq!(signals[0].as_map()["db_mode"].as_str(), "Master");
+        assert_eq!(signals[0].as_map()["db_mode"].as_str(), "Archived");
         set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.expect("owner sets DB mode");
         assert_eq!(take_event_record_chng_signals(&mut client, event_id).len(), 1);
 
@@ -1337,7 +1337,7 @@ fn set_event_db_mode_replica_mounts_remote_db() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (event_id, api_token) = create_event(&mut client, "fanda").await;
-        assert_eq!(db_mode(&mut client, event_id).await, "Archived");
+        assert_eq!(db_mode(&mut client, event_id).await, "Master");
         take_mount_requests(&mut client);
         client.signals.clear();
 
@@ -1352,8 +1352,90 @@ fn set_event_db_mode_replica_mounts_remote_db() {
     });
 }
 
+/// QuickEvent uses the API token as the device ID, the broker rejects its login without the mount point
 #[test]
-fn set_event_db_mode_leaving_replica_removes_mount() {
+fn event_is_mounted_from_creation_to_deletion() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, api_token) = create_event(&mut client, "fanda").await;
+        assert_eq!(
+            take_mount_requests(&mut client),
+            vec![format!(r#"["{api_token}",{{"mountPoint":"test/qx/remotedb/{event_id}"}}]"#)],
+        );
+        client.call(request("eventctl", "deleteEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(take_mount_requests(&mut client), vec![format!(r#"["{api_token}",null]"#)]);
+    });
+}
+
+/// Events created by older versions can miss the mount point, any update registers it
+#[test]
+fn event_update_registers_mount() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, api_token) = create_event(&mut client, "fanda").await;
+        let mount = vec![format!(r#"["{api_token}",{{"mountPoint":"test/qx/remotedb/{event_id}"}}]"#)];
+        take_mount_requests(&mut client);
+
+        assert_eq!(db_mode(&mut client, event_id).await, "Master");
+        update_event_record(&mut client, event_id, r#"{"name":"Cup"}"#, "fanda").await.unwrap();
+        assert_eq!(take_mount_requests(&mut client), mount);
+
+        // registered once, even if DB mode is changed too
+        update_event_record(&mut client, event_id, r#"{"name":"Spring Cup","db_mode":"ReadOnly"}"#, "fanda").await.unwrap();
+        assert_eq!(take_mount_requests(&mut client), mount);
+
+        update_event_record(&mut client, event_id, r#"{"place":"Brno"}"#, "fanda").await.unwrap();
+        assert_eq!(take_mount_requests(&mut client), mount);
+
+        // broker failure leaves the record untouched
+        client.broker_mounts_available = false;
+        update_event_record(&mut client, event_id, r#"{"name":"Autumn Cup"}"#, "fanda").await.expect_err("broker failure is reported");
+        let record = client.call(request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(record.as_map()["name"].as_str(), "Spring Cup");
+    });
+}
+
+#[test]
+fn archiving_event_removes_mount() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, api_token) = create_event(&mut client, "fanda").await;
+        let mounted = vec![format!(r#"["{api_token}",{{"mountPoint":"test/qx/remotedb/{event_id}"}}]"#)];
+        let removed = vec![format!(r#"["{api_token}",null]"#)];
+
+        take_mount_requests(&mut client);
+        set_db_mode(&mut client, event_id, "Archived", "fanda").await.unwrap();
+        assert_eq!(take_mount_requests(&mut client), removed);
+
+        // editing an archived event does not mount it again
+        update_event_record(&mut client, event_id, r#"{"name":"Cup"}"#, "fanda").await.unwrap();
+        assert_eq!(take_mount_requests(&mut client), removed);
+
+        // leaving Archived mode does
+        update_event_record(&mut client, event_id, r#"{"db_mode":"ReadOnly"}"#, "fanda").await.unwrap();
+        assert_eq!(take_mount_requests(&mut client), mounted);
+        update_event_record(&mut client, event_id, r#"{"db_mode":"Archived"}"#, "fanda").await.unwrap();
+        assert_eq!(take_mount_requests(&mut client), removed);
+    });
+}
+
+#[test]
+fn create_event_broker_failure_leaves_no_event() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        client.broker_mounts_available = false;
+        let create = || request("eventctl", "createEvent", r#"{"owner":"fanda"}"#, "fanda", AccessLevel::Write);
+        client.call(create()).await.expect_err("broker failure is reported");
+        let events = client.call(request("eventctl", "listEvents", "", "fanda", AccessLevel::Read)).await.unwrap();
+        assert!(events.as_list().is_empty(), "{events}");
+
+        client.broker_mounts_available = true;
+        client.call(create()).await.expect("creation can be retried");
+    });
+}
+
+#[test]
+fn set_event_db_mode_leaving_replica_keeps_mount() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (event_id, api_token) = create_event(&mut client, "fanda").await;
@@ -1363,7 +1445,7 @@ fn set_event_db_mode_leaving_replica_removes_mount() {
 
         let res = set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         assert_eq!(res, RpcValue::from(true));
-        assert_eq!(take_mount_requests(&mut client), vec![format!(r#"["{api_token}",null]"#)]);
+        assert_eq!(take_mount_requests(&mut client), vec![format!(r#"["{api_token}",{{"mountPoint":"test/qx/remotedb/{event_id}"}}]"#)]);
         assert_eq!(take_db_mode_chng_signals(&mut client, event_id), vec![r#""Master""#.to_string()]);
         assert_eq!(db_mode(&mut client, event_id).await, "Master");
     });
@@ -1388,13 +1470,13 @@ fn set_event_db_mode_same_mode_resyncs_mount_only() {
         assert!(take_db_mode_chng_signals(&mut client, event_id).is_empty());
         assert_eq!(db_mode(&mut client, event_id).await, "Replica");
 
-        // non replica mode removes a possibly stale mount point
+        // non replica mode registers the mount point too
         let res = set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         assert_eq!(res, RpcValue::from(true));
         take_mount_requests(&mut client);
         let res = set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         assert_eq!(res, RpcValue::from(false));
-        assert_eq!(take_mount_requests(&mut client), vec![format!(r#"["{api_token}",null]"#)]);
+        assert_eq!(take_mount_requests(&mut client), vec![format!(r#"["{api_token}",{{"mountPoint":"test/qx/remotedb/{event_id}"}}]"#)]);
     });
 }
 
@@ -1408,7 +1490,7 @@ fn set_event_db_mode_broker_failure_keeps_db_mode() {
 
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.expect_err("broker failure is reported");
         assert!(take_db_mode_chng_signals(&mut client, event_id).is_empty());
-        assert_eq!(db_mode(&mut client, event_id).await, "Archived");
+        assert_eq!(db_mode(&mut client, event_id).await, "Master");
 
         // the change can be retried once the broker accepts mounts
         client.broker_mounts_available = true;
@@ -1430,15 +1512,15 @@ fn set_event_db_mode_access_rights_and_params() {
         assert!(take_mount_requests(&mut client).is_empty());
 
         // super user can change the mode
-        let rq = request(&format!("eventctl/{event_id}"), "setEventDbMode", r#""Master""#, "admin", AccessLevel::Service);
+        let rq = request(&format!("eventctl/{event_id}"), "setEventDbMode", r#""ReadOnly""#, "admin", AccessLevel::Service);
         assert_eq!(client.call(rq).await.unwrap(), RpcValue::from(true));
-        assert_eq!(db_mode(&mut client, event_id).await, "Master");
+        assert_eq!(db_mode(&mut client, event_id).await, "ReadOnly");
 
         // invalid mode is rejected
         take_mount_requests(&mut client);
         set_db_mode(&mut client, event_id, "Foo", "fanda").await.expect_err("invalid db mode");
         assert!(take_mount_requests(&mut client).is_empty());
-        assert_eq!(db_mode(&mut client, event_id).await, "Master");
+        assert_eq!(db_mode(&mut client, event_id).await, "ReadOnly");
     });
 }
 
@@ -1494,6 +1576,7 @@ fn event_config_node_get_set() {
         assert_eq!(get(&mut client, "stageCount").await, RpcValue::from(1));
 
         // value can be set only in Master DB mode
+        set_db_mode(&mut client, event_id, "ReadOnly", "fanda").await.unwrap();
         let err = set(&mut client, "name", r#""Renamed""#).await.unwrap_err();
         assert!(err.message.contains("Master DB mode"), "{err}");
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
