@@ -218,13 +218,13 @@ fn open_event_returns_event_id_and_mount_point() {
         let res = client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
         assert_eq!(res.to_cpon(), expected);
 
-        let res = client.call(with_api_token(request("eventctl", "openEventApiKey", "", "eve", AccessLevel::Read), &api_token)).await.unwrap();
+        let res = client.call(with_api_token(request("eventctl", "openEventApiToken", "", "eve", AccessLevel::Read), &api_token)).await.unwrap();
         assert_eq!(res.to_cpon(), expected);
 
         // the token is accepted in the meta-data only
         let param = format!(r#"{{"api_token":"{api_token}"}}"#);
-        assert_error_contains(client.call(request("eventctl", "openEventApiKey", &param, "eve", AccessLevel::Read)).await, "qx_api_token");
-        client.call(with_api_token(request("eventctl", "openEventApiKey", "", "eve", AccessLevel::Read), "invalid")).await.expect_err("invalid token");
+        assert_error_contains(client.call(request("eventctl", "openEventApiToken", &param, "eve", AccessLevel::Read)).await, "qx_api_token");
+        client.call(with_api_token(request("eventctl", "openEventApiToken", "", "eve", AccessLevel::Read), "invalid")).await.expect_err("invalid token");
     });
 }
 

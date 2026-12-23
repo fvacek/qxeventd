@@ -93,7 +93,7 @@ impl EventCtlNode {
         use EventRole::*;
         Some(match self {
             Self::Root => match method {
-                METH_LIST_EVENTS | METH_EVENT_RECORD | METH_OPEN_EVENT | METH_OPEN_EVENT_API_KEY | METH_CREATE_EVENT => Anyone,
+                METH_LIST_EVENTS | METH_EVENT_RECORD | METH_OPEN_EVENT | METH_OPEN_EVENT_API_TOKEN | METH_CREATE_EVENT => Anyone,
                 METH_API_TOKEN | METH_PUSH_READ_CARD => TokenHolder,
                 METH_UPDATE_EVENT_RECORD | METH_DELETE_EVENT => Owner,
                 _ => return None,
@@ -204,7 +204,7 @@ struct ListEventsResult {
 
 const METH_CREATE_EVENT: &str = "createEvent";
 const METH_OPEN_EVENT: &str = "openEvent";
-const METH_OPEN_EVENT_API_KEY: &str = "openEventApiKey";
+const METH_OPEN_EVENT_API_TOKEN: &str = "openEventApiToken";
 const METH_API_TOKEN: &str = "apiToken";
 const METH_UPDATE_EVENT_RECORD: &str = "updateEventRecord";
 const METH_DELETE_EVENT: &str = "deleteEvent";
@@ -222,7 +222,7 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
         METH_OPEN_EVENT, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, OpenEventResult::RPC_TYPE_STR, &[], "",
     ),
     MetaMethod::new_static(
-        METH_OPEN_EVENT_API_KEY, Flags::None, AccessLevel::Read, "n", OpenEventResult::RPC_TYPE_STR, &[], "",
+        METH_OPEN_EVENT_API_TOKEN, Flags::None, AccessLevel::Read, "n", OpenEventResult::RPC_TYPE_STR, &[], "",
     ),
     MetaMethod::new_static(
         // eventRecordChng is emitted on this node with the changed record, its id tells which event it is
@@ -582,7 +582,7 @@ pub(crate) async fn request_handler(
                                 Ok(OpenEventResult { event_id: p.event_id, mount_point }.to_rpcvalue())
                             })
                         },
-                        METH_OPEN_EVENT_API_KEY => {
+                        METH_OPEN_EVENT_API_TOKEN => {
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
                                 let event_id = api_token_event_id(&rq, &app_state).await?;
                                 let mount_point = open_event(app_state, event_id, client_cmd_tx).await
