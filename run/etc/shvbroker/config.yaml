@@ -84,7 +84,7 @@ access:
       roles:
       - qxanonymous
       access:
-      - shvRI: '**/qxeventd/eventctl/**:'
+      - shvRI: '**/qxeventd/eventctl/**:*'
         grant: wr
     qe:
       roles:
