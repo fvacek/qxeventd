@@ -311,6 +311,11 @@ const MIGRATIONS: &[Migration] = &[
             Ok(())
         }
     },
+    // Must match QuickEvent migrate_31300().
+    Migration {
+        version: 31300,
+        up: |conn| add_column_if_missing(conn, "clubs", "region", "character varying")
+    },
 ];
 
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str, definition: &str) -> anyhow::Result<()> {
@@ -457,6 +462,17 @@ mod tests {
         assert_eq!(cards, [(1, 8001000, false, None), (2, 8001234, true, Some("foo".to_string()))]);
         // siId stays unique
         assert!(conn.execute("INSERT INTO lentcards (siId) VALUES (8001234)", []).is_err());
+    }
+
+    #[test]
+    fn clubs_get_region() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_event_db_connection(&mut conn).unwrap();
+        assert!(column_exists(&conn, "clubs", "region").unwrap());
+        // the column may already exist in a DB with an older version
+        conn.execute("UPDATE config SET cvalue = '31200' WHERE id = 'db.version'", []).unwrap();
+        migrate_event_db_connection(&mut conn).unwrap();
+        assert_eq!(read_db_version(&conn).unwrap(), latest_db_version());
     }
 
     #[test]
