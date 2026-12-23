@@ -31,8 +31,6 @@ access:
     browse:
       roles: []
       access:
-      - shvRI: '**/pullDb:snapshotNow'
-        grant: srv
       - shvRI: '**:*'
         grant: bws
     client:
