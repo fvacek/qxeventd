@@ -789,7 +789,7 @@ pub(crate) struct EventRecord {
 }
 
 /// The event record with its API token, which is not a part of [`EventRecord`]. The token is created
-/// with the event and cannot be changed, only the owner or a user with Service access can read it
+/// with the event and cannot be changed, only the token holder, the owner or a super user can read it
 /// by `eventctl:apiToken`.
 #[derive(Debug, Clone)]
 pub(crate) struct EventRecordWithToken {

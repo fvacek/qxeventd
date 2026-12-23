@@ -1,5 +1,5 @@
 
-use log::warn;
+use log::{error, warn};
 use qxsql::sql::{CREATE_PARAMS, CREATE_RESULT, DELETE_PARAMS, DELETE_RESULT, EXEC_PARAMS, EXEC_RESULT, QUERY_PARAMS, QUERY_RESULT, READ_PARAMS, READ_RESULT, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, UPDATE_PARAMS, UPDATE_RESULT};
 use qxsql::DbValue;
 use qxsql::sql::record_from_slice;
@@ -19,7 +19,7 @@ use crate::qxchange::{self, Data, LateEntry, QxChangeRecord, QxChangeRecordChang
 use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
-use crate::qe::EventConfig;
+use crate::qe::{EventConfig, eventconfignode};
 use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, SiMillis, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
 use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordChange, SharedAppState, State};
@@ -54,22 +54,105 @@ impl EventCtlNode {
             _ => Err(anyhow::anyhow!("invalid path: {}", path))
         }
     }
+
+    /// All the nodes of the event with their paths, `config/**` stands for all the config values.
+    fn all(event_id: EventId) -> Vec<(String, Self)> {
+        let event_path = format!("eventctl/{event_id}");
+        vec![
+            ("eventctl".to_string(), Self::Root),
+            (event_path.clone(), Self::Event(event_id)),
+            (format!("{event_path}/config"), Self::EventConfig(event_id, String::new())),
+            (format!("{event_path}/config/**"), Self::EventConfig(event_id, "**".to_string())),
+            (format!("{event_path}/sql"), Self::EventSqlApi(event_id)),
+            (format!("{event_path}/pushDb"), Self::PushEventDbFileNode(event_id)),
+            (format!("{event_path}/pullDb"), Self::PullEventDbFileNode(event_id)),
+            (format!("{event_path}/qxChangesFeed"), Self::QxChangesFeedNode(event_id)),
+        ]
+    }
+
+    /// Methods declared on the node. Not every config node has all the methods, the request is resolved
+    /// by the config node itself.
+    fn methods(&self) -> &'static [MetaMethod] {
+        match self {
+            Self::Root => EVENTCTL_ROOT_METHODS,
+            Self::Event(_) => EVENTCTL_NODE_METHODS,
+            Self::EventConfig(_, path) if path.is_empty() => eventconfignode::ROOT_NODE_METHODS,
+            Self::EventConfig(..) => eventconfignode::STRING_NODE_METHODS,
+            Self::EventSqlApi(_) => EVENTCTL_SQL_NODE_METHODS,
+            Self::PushEventDbFileNode(_) => PUSH_EVENT_DB_FILE_NODE_METHODS,
+            Self::PullEventDbFileNode(_) => PULL_EVENT_DB_FILE_NODE_METHODS,
+            Self::QxChangesFeedNode(_) => QXCHANGES_FEED_NODE_METHODS,
+        }
+    }
+
+    /// The access control rules: the minimal role required to call `method`.
+    /// `None` means that nobody can call it, so a method forgotten here is not open to everybody.
+    ///
+    /// All the methods need the Read access level only, except `createEvent`, which needs Write.
+    fn required_role(&self, method: &str) -> Option<EventRole> {
+        use EventRole::*;
+        Some(match self {
+            Self::Root => match method {
+                METH_LIST_EVENTS | METH_EVENT_RECORD | METH_OPEN_EVENT | METH_OPEN_EVENT_API_KEY | METH_CREATE_EVENT => Anyone,
+                METH_API_TOKEN | METH_PUSH_READ_CARD => TokenHolder,
+                METH_UPDATE_EVENT_RECORD | METH_DELETE_EVENT => Owner,
+                _ => return None,
+            },
+            Self::Event(_) => match method {
+                METH_EVENT_LIST_METHODS | METH_EVENT_STATUS | METH_EVENT_IS_OPEN | METH_EVENT_DB_MODE => Anyone,
+                // competitors can change only their own pending late entries, see check_late_entry_change()
+                METH_EVENT_UPDATE_LATE_ENTRY => LoggedIn,
+                METH_EVENT_UPDATE_RUN | METH_EVENT_UPDATE_COMPETITOR | METH_EVENT_TRANSACTION_BATCH => Organizer,
+                METH_EVENT_CLOSE | METH_SET_EVENT_DB_MODE => TokenHolder,
+                _ => return None,
+            },
+            Self::EventConfig(..) => match method {
+                eventconfignode::METH_GET => Anyone,
+                eventconfignode::METH_SET => TokenHolder,
+                _ => return None,
+            },
+            Self::EventSqlApi(_) => match method {
+                METH_SQL_QUERY | METH_SQL_READ => Anyone,
+                METH_SQL_EXEC | METH_SQL_CREATE | METH_SQL_UPDATE | METH_SQL_DELETE | METH_SQL_TRANSACTION_BATCH => Organizer,
+                _ => return None,
+            },
+            Self::PushEventDbFileNode(_) => match method {
+                filenode::METH_STAT | filenode::METH_SIZE | filenode::METH_CRC | filenode::METH_SHA1 | filenode::METH_READ
+                | filenode::METH_WRITE | filenode::METH_TRUNCATE | filenode::METH_APPEND | METH_PUSH_DB_COMMIT => TokenHolder,
+                _ => return None,
+            },
+            Self::PullEventDbFileNode(_) => match method {
+                filenode::METH_STAT | filenode::METH_SIZE | filenode::METH_CRC | filenode::METH_SHA1 | filenode::METH_READ
+                | METH_PULL_DB_SNAPSHOT => LoggedIn,
+                // it interrupts downloads of the others
+                METH_PULL_DB_SNAPSHOT_NOW => TokenHolder,
+                _ => return None,
+            },
+            Self::QxChangesFeedNode(_) => match method {
+                qefeed::METH_LAST_ID | qefeed::METH_COUNT | qefeed::METH_READ | qefeed::METH_TRIM => TokenHolder,
+                _ => return None,
+            },
+        })
+    }
+
+    /// The event the request is about. The root node methods have it in the `event_id` param,
+    /// except `pushReadCard`, which is about the event of the API token.
+    async fn request_event_id(&self, rq: &RpcMessage, app_state: &SharedAppState, method: &str) -> Result<EventId, RpcError> {
+        match self {
+            Self::Root if method == METH_PUSH_READ_CARD => api_token_event_id(rq, app_state).await,
+            Self::Root => rq.param()
+                .and_then(|param| param.get("event_id"))
+                .and_then(|event_id| i64::try_from(event_id).ok())
+                .ok_or_else(|| RpcError::new(RpcErrorCode::InvalidParam, format!("Method {method} requires the event_id param"))),
+            Self::Event(event_id) | Self::EventConfig(event_id, _) | Self::EventSqlApi(event_id)
+            | Self::PushEventDbFileNode(event_id) | Self::PullEventDbFileNode(event_id) | Self::QxChangesFeedNode(event_id) => Ok(*event_id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
 struct EventIdParam {
     event_id: EventId,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
-struct ApiTokenParam {
-    api_token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
-struct PushReadCardParam {
-    api_token: String,
-    card: ReadCard,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
@@ -93,12 +176,13 @@ pub(crate) fn sanitize_user_id(rq: &RpcMessage) -> Option<&str> {
     rq.user_id().map(|user_id| user_id.split(':').next().unwrap_or(user_id))
 }
 
-/// The e-mail of a logged-in user, they log in with an e-mail user name (`<email>:<broker>`),
+/// Whether the user is logged in, they log in with an e-mail user name (`<email>:<broker>`),
 /// an anonymous user with any other (e.g. `qxanonymous:<broker>`).
-fn logged_in_email(user_id: &str) -> Option<&str> {
-    user_id.contains('@').then_some(user_id)
+fn is_logged_in(user_id: &str) -> bool {
+    user_id.contains('@')
 }
 
+/// Request meta-data key of the event API token, the only way to pass the token.
 pub const QX_API_TOKEN: &str = "qx_api_token";
 
 pub const METH_EVENT_DB_MODE: &str = "eventDbMode";
@@ -118,194 +202,298 @@ struct ListEventsResult {
     events: Vec<EventListItem>,
 }
 
-/// The caller's role in an event, it decides the event specific rights.
+const METH_CREATE_EVENT: &str = "createEvent";
+const METH_OPEN_EVENT: &str = "openEvent";
+const METH_OPEN_EVENT_API_KEY: &str = "openEventApiKey";
+const METH_API_TOKEN: &str = "apiToken";
+const METH_UPDATE_EVENT_RECORD: &str = "updateEventRecord";
+const METH_DELETE_EVENT: &str = "deleteEvent";
+const METH_LIST_EVENTS: &str = "listEvents";
+const METH_PUSH_READ_CARD: &str = "pushReadCard";
+const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
+    META_METHOD_DIR,
+    META_METHOD_LS,
+    MetaMethod::new_static(
+        // the caller owns the created event, only a SuperUser can create one for somebody else
+        // there is no event to have a role in yet, so this is the only method guarded by the broker access level
+        METH_CREATE_EVENT, Flags::UserIDRequired, AccessLevel::Write, CreateEventParam::RPC_TYPE_STR, CreateEventResult::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_OPEN_EVENT, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, OpenEventResult::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_OPEN_EVENT_API_KEY, Flags::None, AccessLevel::Read, "n", OpenEventResult::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        // eventRecordChng is emitted on this node with the changed record, its id tells which event it is
+        METH_EVENT_RECORD, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR,
+        &[(SIG_EVENT_RECORD_CHNG, Some(EventRecord::RPC_TYPE_STR))], "",
+    ),
+    MetaMethod::new_static(
+        METH_API_TOKEN, Flags::UserIDRequired, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, String::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_UPDATE_EVENT_RECORD, Flags::UserIDRequired, AccessLevel::Read, UpdateEventRecordParams::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_DELETE_EVENT, Flags::UserIDRequired, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_LIST_EVENTS, Flags::None, AccessLevel::Read, "n", ListEventsResult::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        // the API token in the request meta-data tells which event it is
+        // opens the event, in Master DB mode the card is written to the event DB cards table and the cards ID is returned,
+        // in Replica DB mode it is queued in the qxChangesFeed for QuickEvent and the feed record ID is returned
+        METH_PUSH_READ_CARD, Flags::UserIDRequired, AccessLevel::Read, ReadCard::RPC_TYPE_STR, "i", &[], "",
+    ),
+];
+
+const METH_EVENT_UPDATE_LATE_ENTRY: &str = "updateLateEntry";
+const METH_EVENT_UPDATE_RUN: &str = "updateRun";
+const METH_EVENT_TRANSACTION_BATCH: &str = "transactionBatch";
+const METH_EVENT_UPDATE_COMPETITOR: &str = "updateCompetitor";
+const METH_EVENT_CLOSE: &str = "close";
+const METH_EVENT_LIST_METHODS: &str = "listMethods";
+const METH_SET_EVENT_DB_MODE: &str = "setEventDbMode";
+const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
+    META_METHOD_DIR,
+    META_METHOD_LS,
+    MetaMethod::new_static(
+        METH_EVENT_UPDATE_LATE_ENTRY, Flags::UserIDRequired, AccessLevel::Read, LateEntryParams::RPC_TYPE_STR, "b|i", &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Read, RunChange::RPC_TYPE_STR, "b|i", &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_EVENT_UPDATE_COMPETITOR, Flags::UserIDRequired, AccessLevel::Read, CompetitorChange::RPC_TYPE_STR, "b|i", &[], "",
+    ),
+    MetaMethod::new_static(
+        // like updateRun and updateCompetitor, but all the changes are done in a single transaction
+        METH_EVENT_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Read, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
+    ),
+    MetaMethod::new_static(
+        // UserIDRequired, the result depends on the caller's role
+        METH_EVENT_LIST_METHODS, Flags::UserIDRequired, AccessLevel::Read, "n", ListMethodsResult::RPC_TYPE_STR, &[],
+        "Methods of the event with the minimal role they require, the caller's role and whether they can call the method",
+    ),
+    MetaMethod::new_static(
+        METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_EVENT_CLOSE, Flags::UserIDRequired, AccessLevel::Read, "",  "", &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_EVENT_IS_OPEN, Flags::IsGetter, AccessLevel::Read, "", bool::RPC_TYPE_STR,
+        &[(SIG_EVENT_IS_OPEN_CHNG, Some(bool::RPC_TYPE_STR))], "",
+    ),
+    MetaMethod::new_static(
+        METH_EVENT_DB_MODE, Flags::IsGetter, AccessLevel::Read, "", EventDbMode::RPC_TYPE_STR,
+        &[(SIG_EVENT_DB_MODE_CHNG, Some(EventDbMode::RPC_TYPE_STR))], "",
+    ),
+    MetaMethod::new_static(
+        METH_SET_EVENT_DB_MODE, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Read, EventDbMode::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+    ),
+];
+
+const METH_SQL_QUERY: &str = "query";
+const METH_SQL_EXEC: &str = "exec";
+const METH_SQL_CREATE: &str = "create";
+const METH_SQL_READ: &str = "read";
+const METH_SQL_UPDATE: &str = "update";
+const METH_SQL_DELETE: &str = "delete";
+const METH_SQL_TRANSACTION_BATCH: &str = "transactionBatch";
+const EVENTCTL_SQL_NODE_METHODS: &[MetaMethod] = &[
+    META_METHOD_DIR, META_METHOD_LS,
+    MetaMethod::new_static(
+        METH_SQL_QUERY, Flags::None, AccessLevel::Read, QUERY_PARAMS, QUERY_RESULT, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_SQL_EXEC, Flags::UserIDRequired, AccessLevel::Read, EXEC_PARAMS, EXEC_RESULT, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_SQL_CREATE, Flags::UserIDRequired, AccessLevel::Read, CREATE_PARAMS, CREATE_RESULT, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_SQL_READ, Flags::None, AccessLevel::Read, READ_PARAMS, READ_RESULT, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_SQL_UPDATE, Flags::UserIDRequired, AccessLevel::Read, UPDATE_PARAMS, UPDATE_RESULT, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_SQL_DELETE, Flags::UserIDRequired, AccessLevel::Read, DELETE_PARAMS, DELETE_RESULT, &[], "",
+    ),
+    MetaMethod::new_static(
+        METH_SQL_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Read, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
+    ),
+];
+
+const METH_PUSH_DB_COMMIT: &str = "commit";
+const PUSH_EVENT_DB_FILE_NODE_METHODS: &[MetaMethod] = &[
+    META_METHOD_DIR, META_METHOD_LS, META_FILE_STAT, META_FILE_SIZE, META_FILE_CRC, META_FILE_SHA1, META_FILE_READ, META_FILE_WRITE, META_FILE_TRUNCATE, META_FILE_APPEND,
+    MetaMethod::new_static(
+        // param is SHA-1 of the uncompressed database
+        METH_PUSH_DB_COMMIT, Flags::UserIDRequired, AccessLevel::Read, "b(20)", "n", &[], "",
+    ),
+];
+
+const QXCHANGES_FEED_NODE_METHODS: &[MetaMethod] = &[
+    META_METHOD_DIR, META_METHOD_LS, META_FEED_LAST_ID, META_FEED_COUNT, META_FEED_READ, META_FEED_TRIM,
+];
+
+const METH_PULL_DB_SNAPSHOT: &str = "snapshot";
+const METH_PULL_DB_SNAPSHOT_NOW: &str = "snapshotNow";
+// Fields added to the standard file node stat, which uses keys up to 6
+const STAT_SNAPSHOT_AGE_MSEC: i32 = 7;
+const STAT_SNAPSHOT_GENERATION: i32 = 8;
+const PULL_EVENT_DB_FILE_NODE_METHODS: &[MetaMethod] = &[
+    META_METHOD_DIR, META_METHOD_LS,
+    MetaMethod::new_static(
+        filenode::METH_STAT, filenode::USER_ID_GETTER, AccessLevel::Read, "n", filenode::STAT_RESULT, &[],
+        "Standard file stat with the snapshot age in msec (key 7) and generation (key 8)",
+    ),
+    META_FILE_SIZE, META_FILE_CRC, META_FILE_SHA1,
+    MetaMethod::new_static(
+        filenode::METH_READ, filenode::USER_ID_LARGE_RESULT, AccessLevel::Read,
+        "[i(0,):offset,i(0,):size,i:generation]", filenode::READ_RESULT, &[],
+        "Fails if the snapshot is not of the given generation, see the snapshot method",
+    ),
+    MetaMethod::new_static(
+        METH_PULL_DB_SNAPSHOT, Flags::UserIDRequired, AccessLevel::Read, "n", "i", &[],
+        "Creates DB snapshot, or postpones expiration of the existing one. Returns its generation. The snapshot expires when it is not used for 30 sec.",
+    ),
+    MetaMethod::new_static(
+        METH_PULL_DB_SNAPSHOT_NOW, Flags::UserIDRequired, AccessLevel::Read, "n", "i", &[],
+        "Creates new DB snapshot even if the existing one is being used. Returns its generation.",
+    ),
+];
+
+/// The caller's role in an event, each role has also the rights of the roles before it.
+/// Which role a method requires is defined by [`EventCtlNode::required_role`] only.
 ///
-/// Methods enabled for each role: ✓ means callable with `Read` access, `Write`/`Service` means
-/// the caller needs that access level, ✗ means never. A caller without a role (banned member,
-/// API token of another event, unknown event) cannot call any `UserIDRequired` method,
-/// which is every method below without ✓ in the `Other` column, except `createEvent`.
-///
-/// | Node                | Method                                                          | Owner, Admin | ApiTokenHolder | Organizer | LoggedInCompetitor   | Other   |
-/// |---------------------|-----------------------------------------------------------------|--------------|----------------|-----------|----------------------|---------|
-/// | `eventctl`          | `listEvents`, `eventRecord`, `openEvent`, `openEventApiKey`     | ✓            | ✓              | ✓         | ✓                    | ✓       |
-/// | `eventctl`          | `createEvent` (the caller becomes the owner)                    | Write        | Write          | Write     | Write                | Write   |
-/// | `eventctl`          | `apiToken`                                                      | ✓            | ✓              | Service   | Service              | Service |
-/// | `eventctl`          | `updateEventRecord`                                             | ✓            | Service        | Service   | Service              | Service |
-/// | `eventctl`          | `deleteEvent`                                                   | ✓            | ✗              | ✗        | ✗                    | ✗      |
-/// | `eventctl`          | `pushReadCard` (the API token in the param authorizes it)       | Read         | Read           | Read      | Read                 | Read    |
-/// | `eventctl/<id>`     | `status`, `isOpen`, `eventDbMode`                               | ✓            | ✓              | ✓         | ✓                    | ✓       |
-/// | `eventctl/<id>`     | `updateLateEntry`                                               | ✓            | ✓              | ✓         | ✓ ¹                  | ✗       |
-/// | `eventctl/<id>`     | `updateRun`, `updateCompetitor` (Master, Replica mode)          | ✓            | ✓              | ✓         | Write                | Write   |
-/// | `eventctl/<id>`     | `close`                                                         | ✓            | ✓              | Service   | Service              | Service |
-/// | `eventctl/<id>`     | `setEventDbMode`                                                | ✓            | ✓              | Service   | Service              | Service |
-/// | `eventctl/<id>/sql` | `query`, `read`                                                 | ✓            | ✓              | ✓         | ✓                    | ✓       |
-/// | `eventctl/<id>/sql` | `exec`, `create`, `update`, `delete`                            | ✓            | ✓              | ✓         | Write                | Write   |
-/// | `eventctl/<id>/config/**` | `get`                                                     | ✓            | ✓              | ✓         | ✓                    | ✓       |
-/// | `eventctl/<id>/config/**` | `set` (Master DB mode only)                               | ✓            | ✓              | Write     | Write                | Write   |
-/// | `eventctl/<id>/pushDb` | `stat`, `size`, `crc`, `sha1`, `read`, `write`, `truncate`, `append`, `commit` | ✓            | ✓ | Service | Service              | Service |
-/// | `eventctl/<id>/pullDb` | `stat`, `size`, `crc`, `sha1`, `read`, `snapshot`            | ✓            | ✓              | ✓         | ✓                    | Service |
-/// | `eventctl/<id>/pullDb` | `snapshotNow`                                                | ✓            | ✓              | Service   | Service              | Service |
-/// | `eventctl/<id>/qxChangesFeed` | `lastId`, `count`, `read`, `trim`                     | ✓            | ✓              | Service   | Service              | Service |
-///
-/// ¹ Only the caller's own pending late entries can be changed.
-/// `qxChangesFeed:trim` is refused in Master DB mode, the queued changes are applied by qxeventd then.
-///
-/// A logged-in competitor is a user logged in with an e-mail (`<email>:<broker>`),
-/// `Other` is an anonymous one (e.g. `qxanonymous:<broker>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The API token is a credential, it is accepted only in the request meta-data, see [`QX_API_TOKEN`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, RpcTypeStr)]
 pub(crate) enum EventRole {
-    /// A caller with Service access, who is not the owner, with their user ID if any.
-    /// Has the same rights as the owner.
-    Admin(Option<String>),
-    /// The event record's `owner` with their user ID.
-    /// Only the owner and an admin can edit the event record and delete the event.
-    Owner(String),
-    /// A caller with a valid `qx_api_token` (e.g. QuickEvent), who is not the owner.
-    /// Has the organizer rights, plus reading the event record, closing the event, changing the event DB mode
-    /// and config, and pushing the event DB.
-    ApiTokenHolder,
-    /// An `Organizer` member with their user ID, can write to the event DB and manage late entries.
-    Organizer(String),
-    /// A user logged in with `email`, can make late entries and change own pending ones,
+    /// Anybody, including an anonymous user (e.g. `qxanonymous:<broker>`).
+    Anyone,
+    /// A user logged in with an e-mail (`<email>:<broker>`), can make late entries and change own pending ones,
     /// and download the event DB.
-    LoggedInCompetitor(String),
-    /// Anybody else (anonymous user), cannot make late entries.
-    Other,
+    LoggedIn,
+    /// An `Organizer` member, can write to the event DB and manage late entries.
+    Organizer,
+    /// A caller with the valid event API token (e.g. QuickEvent), can also manage the opened event:
+    /// close it, change its DB mode and config, push its DB and read cards.
+    TokenHolder,
+    /// The event record's `owner`, can also edit the event record and delete the event.
+    Owner,
+    /// Any caller with at least the `srv` (Service) access level, regardless of the event members and the API token.
+    SuperUser,
 }
 
-impl EventRole {
-    /// The user ID carried by the role, `ApiTokenHolder` (e.g. QuickEvent) does not carry one,
-    /// an `Admin` may call without it.
-    fn user_id(&self) -> Option<&str> {
-        match self {
-            EventRole::Owner(user_id) | EventRole::Organizer(user_id) | EventRole::LoggedInCompetitor(user_id) => Some(user_id),
-            EventRole::Admin(user_id) => user_id.as_deref(),
-            EventRole::ApiTokenHolder | EventRole::Other => None,
-        }
-    }
-}
-
-fn is_admin(rq: &RpcMessage) -> bool {
+fn is_super_user(rq: &RpcMessage) -> bool {
     rq.access_level().is_some_and(|level| level >= AccessLevel::Service as i32)
 }
 
+fn request_api_token(rq: &RpcMessage) -> Option<&str> {
+    rq.meta().get(QX_API_TOKEN).map(|token| token.as_str())
+}
+
+/// The event the API token in the request meta-data belongs to.
+async fn api_token_event_id(rq: &RpcMessage, app_state: &SharedAppState) -> Result<EventId, RpcError> {
+    let Some(api_token) = request_api_token(rq) else {
+        return Err(str_to_rpc_error(&format!("{QX_API_TOKEN} is required in the request meta-data")));
+    };
+    State::api_token_to_event_id(app_state, api_token).await.map_err(anyhow_to_rpc_error)
+}
+
 /// The caller's role in the event, `None` when they are denied any event specific access
-/// (unknown event, banned user, API token of another event).
-pub(crate) async fn caller_event_role(rq: &RpcMessage, app_state: &SharedAppState, event_id: EventId) -> Option<EventRole> {
-    // 1. Resolve the event; reject if unavailable.
+/// (unknown event, banned user, wrong API token), they can call only the methods for `Anyone` then.
+async fn caller_event_role(rq: &RpcMessage, app_state: &SharedAppState, event_id: EventId) -> Option<EventRole> {
+    if is_super_user(rq) {
+        return Some(EventRole::SuperUser);
+    }
     let Ok(event) = app_state.event_record(event_id).await else {
         warn!("Invalid event id: {event_id}");
         return None;
     };
-    let event_record = &event.record;
 
-    // 2. Identify the user and reject if banned, regardless of API token.
+    // A banned user is rejected regardless of the API token.
     let user_id = sanitize_user_id(rq);
-    let user_role = user_id.and_then(|u| event_record.config.members.get(u));
-    if user_role == Some(&Role::Banned) {
+    let member_role = user_id.and_then(|u| event.record.config.members.get(u));
+    if member_role == Some(&Role::Banned) {
         warn!("User: {user_id:?} is banned");
         return None;
     }
 
-    // 3. Validate the API token if supplied.
-    let valid_api_token = match rq.meta().get(QX_API_TOKEN).map(|v| v.as_str()) {
-        Some(api_token) if api_token == event.api_token => true,
-        Some(_) => {
-            warn!("API token does not match event_id: {event_id}");
-            return None;
-        }
-        None => false,
-    };
+    let api_token = request_api_token(rq);
+    if api_token.is_some_and(|api_token| api_token != event.api_token) {
+        warn!("API token does not match event_id: {event_id}");
+        return None;
+    }
 
-    // 4. The owner and admins have all rights, organizers the event management ones.
-    if let Some(user_id) = user_id.filter(|&u| u == event_record.owner) {
-        Some(EventRole::Owner(user_id.to_string()))
-    } else if is_admin(rq) {
-        Some(EventRole::Admin(user_id.map(str::to_string)))
-    } else if valid_api_token {
-        Some(EventRole::ApiTokenHolder)
-    } else if let (Some(user_id), Some(Role::Organizer)) = (user_id, user_role) {
-        Some(EventRole::Organizer(user_id.to_string()))
-    } else if let Some(email) = user_id.and_then(logged_in_email) {
-        Some(EventRole::LoggedInCompetitor(email.to_string()))
+    Some(if user_id == Some(event.record.owner.as_str()) {
+        EventRole::Owner
+    } else if api_token.is_some() {
+        EventRole::TokenHolder
+    } else if member_role == Some(&Role::Organizer) {
+        EventRole::Organizer
+    } else if user_id.is_some_and(is_logged_in) {
+        EventRole::LoggedIn
     } else {
-        Some(EventRole::Other)
+        EventRole::Anyone
+    })
+}
+
+/// Checks that the caller has the role `required` by `method` of `node`.
+async fn check_caller_role(rq: &RpcMessage, app_state: &SharedAppState, node: &EventCtlNode, method: &str, required: EventRole) -> Result<(), RpcError> {
+    if required == EventRole::Anyone {
+        return Ok(());
+    }
+    let event_id = node.request_event_id(rq, app_state, method).await?;
+    let role = caller_event_role(rq, app_state, event_id).await;
+    if role.is_some_and(|role| role >= required) {
+        Ok(())
+    } else {
+        Err(permission_denied(&format!("Method {method} requires the {required:?} role, the caller's role: {role:?}")))
     }
 }
 
-/// Rights to call `method_name` for a caller with `role`: the owner, API token holder and organizers need Read access only,
-/// others the method's own access level, nobody when the role is `None`.
-fn method_access_level_for_role(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
-    let Some(mm) = methods.iter().find(|&m| m.name == method_name) else {
-        warn!("Unknown method: {method_name}");
-        return vec![];
-    };
-    if !mm.flags.contains(Flags::UserIDRequired) {
-        return vec![ mm.clone() ];
-    }
-    let Some(role) = role else {
-        return vec![];
-    };
-    let called_by_event_organizer = matches!(role, EventRole::Owner(_) | EventRole::Admin(_) | EventRole::ApiTokenHolder | EventRole::Organizer(_));
-    if !called_by_event_organizer {
-        warn!("Method: {method_name} not called by event organizer");
-    }
-    vec![
-        MetaMethod::new_static(
-            &mm.name,
-            mm.flags,
-            if called_by_event_organizer { AccessLevel::Read } else { mm.access },
-            mm.param.as_ref(),
-            mm.result.as_ref(),
-            &[],
-            mm.description.as_ref(),
-        )
-    ]
+#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
+struct MethodRole {
+    path: String,
+    method: String,
+    min_role: EventRole,
+    callable: bool,
 }
 
-/// The caller's role, looked up only when `method_name` needs it (is `UserIDRequired`).
-async fn method_caller_role(rq: &RpcMessage, app_state: &SharedAppState, event_id: Option<EventId>, method_name: &str, methods: &'static [MetaMethod]) -> Option<EventRole> {
-    let needs_role = methods.iter().any(|m| m.name == method_name && m.flags.contains(Flags::UserIDRequired));
-    match event_id {
-        Some(event_id) if needs_role => caller_event_role(rq, app_state, event_id).await,
-        None if needs_role => {
-            warn!("Event id not provided for method: {method_name}");
-            None
+#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
+struct ListMethodsResult {
+    role: Option<EventRole>,
+    methods: Vec<MethodRole>,
+}
+
+/// Methods of the event and the root node with the minimal role they require. `callable` tells whether
+/// a caller with `role` and `access_level` can call them.
+fn list_methods(event_id: EventId, role: Option<EventRole>, access_level: i32) -> ListMethodsResult {
+    let mut methods = vec![];
+    for (path, node) in EventCtlNode::all(event_id) {
+        for mm in node.methods().iter().filter(|mm| !is_dir_or_ls(mm)) {
+            // a method without a role cannot be called by anybody
+            let Some(min_role) = node.required_role(&mm.name) else { continue };
+            let has_role = min_role == EventRole::Anyone || role.is_some_and(|role| role >= min_role);
+            methods.push(MethodRole {
+                path: path.clone(),
+                method: mm.name.to_string(),
+                min_role,
+                callable: has_role && access_level >= mm.access as i32,
+            });
         }
-        _ => None,
     }
+    ListMethodsResult { role, methods }
 }
 
-pub(crate) async fn escalate_event_owner_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
-    let role = method_caller_role(rq, &app_state, event_id, &method_name, methods).await;
-    method_access_level_for_role(&method_name, methods, role)
-}
-
-/// Like [`escalate_event_owner_rights`], but organizer members count as anybody else.
-pub(crate) async fn escalate_owner_or_api_token_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
-    let role = method_caller_role(rq, &app_state, event_id, &method_name, methods).await;
-    owner_or_api_token_method_rights(&method_name, methods, role)
-}
-
-/// Like [`escalate_event_owner_rights`], but any logged-in user has the same rights as organizers.
-async fn escalate_logged_in_user_rights(rq: &RpcMessage, app_state: SharedAppState, event_id: Option<EventId>, method_name: String, methods: &'static [MetaMethod]) -> Vec<MetaMethod> {
-    let role = method_caller_role(rq, &app_state, event_id, &method_name, methods).await;
-    let role = role.map(|role| if let EventRole::LoggedInCompetitor(user_id) = role { EventRole::Organizer(user_id) } else { role });
-    method_access_level_for_role(&method_name, methods, role)
-}
-
-/// Rights to call an owner-only method: API token holders and organizers count as anybody else, so only the owner
-/// (or a caller with the method's own access level, Service) can call it.
-fn owner_only_method_rights(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
-    let role = role.map(|role| if matches!(role, EventRole::ApiTokenHolder | EventRole::Organizer(_)) { EventRole::Other } else { role });
-    method_access_level_for_role(method_name, methods, role)
-}
-
-/// Rights to call a method reserved to the owner and the API token holder (QuickEvent):
-/// organizer members count as anybody else.
-fn owner_or_api_token_method_rights(method_name: &str, methods: &'static [MetaMethod], role: Option<EventRole>) -> Vec<MetaMethod> {
-    let role = role.map(|role| if matches!(role, EventRole::Organizer(_)) { EventRole::Other } else { role });
-    method_access_level_for_role(method_name, methods, role)
+fn is_dir_or_ls(mm: &MetaMethod) -> bool {
+    mm.name == META_METHOD_DIR.name || mm.name == META_METHOD_LS.name
 }
 
 fn permission_denied(msg: &str) -> RpcError {
@@ -342,55 +530,20 @@ pub(crate) async fn request_handler(
             return err_unresolved_request();
         }
     };
+    // The only access check of all the methods, the handlers below do not have to care.
+    if let Method::Other(m) = Method::from_request(&rq) {
+        let Some(required) = node_type.required_role(m.method()) else {
+            if node_type.methods().iter().any(|mm| mm.name == m.method() && !is_dir_or_ls(mm)) {
+                error!("Method {shv_path}:{} has no required role defined, nobody can call it", m.method());
+            }
+            return err_unresolved_request();
+        };
+        if let Err(err) = check_caller_role(&rq, &app_state, &node_type, m.method(), required).await {
+            return m.resolve(node_type.methods(), async move || Err::<RpcValue, _>(err));
+        }
+    }
     match node_type {
         EventCtlNode::Root => {
-            const METH_CREATE_EVENT: &str = "createEvent";
-            const METH_OPEN_EVENT: &str = "openEvent";
-            const METH_OPEN_EVENT_API_KEY: &str = "openEventApiKey";
-            const METH_API_TOKEN: &str = "apiToken";
-            const METH_UPDATE_EVENT_RECORD: &str = "updateEventRecord";
-            const METH_DELETE_EVENT: &str = "deleteEvent";
-            const METH_LIST_EVENTS: &str = "listEvents";
-            const METH_PUSH_READ_CARD: &str = "pushReadCard";
-            const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR,
-                META_METHOD_LS,
-                MetaMethod::new_static(
-                    // the caller owns the created event, only a user with Service access can create one for somebody else
-                    METH_CREATE_EVENT, Flags::UserIDRequired, AccessLevel::Write, CreateEventParam::RPC_TYPE_STR, CreateEventResult::RPC_TYPE_STR, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_OPEN_EVENT, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, OpenEventResult::RPC_TYPE_STR, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_OPEN_EVENT_API_KEY, Flags::None, AccessLevel::Read, ApiTokenParam::RPC_TYPE_STR, OpenEventResult::RPC_TYPE_STR, &[], "",
-                ),
-                MetaMethod::new_static(
-                    // eventRecordChng is emitted on this node with the changed record, its id tells which event it is
-                    METH_EVENT_RECORD, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, EventRecord::RPC_TYPE_STR,
-                    &[(SIG_EVENT_RECORD_CHNG, Some(EventRecord::RPC_TYPE_STR))], "",
-                ),
-                MetaMethod::new_static(
-                    // user with Service access, user_id == event_owner or the API token holder (QuickEvent) can read the API token
-                    METH_API_TOKEN, Flags::UserIDRequired, AccessLevel::Service, EventIdParam::RPC_TYPE_STR, String::RPC_TYPE_STR, &[], "",
-                ),
-                MetaMethod::new_static(
-                    // only user_id == event_owner or a user with Service access can update event records
-                    METH_UPDATE_EVENT_RECORD, Flags::UserIDRequired, AccessLevel::Service, UpdateEventRecordParams::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_DELETE_EVENT, Flags::UserIDRequired, AccessLevel::Read, ApiTokenParam::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_LIST_EVENTS, Flags::None, AccessLevel::Read, "n", ListEventsResult::RPC_TYPE_STR, &[], "",
-                ),
-                MetaMethod::new_static(
-                    // the API token authorizes the push, in Master DB mode the card is written to the event DB cards table
-                    // and the cards ID is returned, in Replica DB mode it is queued in the qxChangesFeed for QuickEvent
-                    // and the feed record ID is returned
-                    METH_PUSH_READ_CARD, Flags::None, AccessLevel::Read, PushReadCardParam::RPC_TYPE_STR, "i", &[], "",
-                ),
-            ];
 
             match Method::from_request(&rq) {
                 Method::Dir(dir) => dir.resolve(EVENTCTL_ROOT_METHODS),
@@ -407,7 +560,7 @@ pub(crate) async fn request_handler(
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let owner = if is_admin(&rq) {
+                                let owner = if is_super_user(&rq) {
                                     p.owner
                                 } else {
                                     sanitize_user_id(&rq).map(str::to_string)
@@ -430,13 +583,8 @@ pub(crate) async fn request_handler(
                             })
                         },
                         METH_OPEN_EVENT_API_KEY => {
-                            let p = match ApiTokenParam::try_from_rpcvalue(rq.param().unwrap_or_default()) {
-                                Ok(params) => params,
-                                Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
-                            };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let event_id = State::api_token_to_event_id(&app_state, &p.api_token).await
-                                    .map_err(anyhow_to_rpc_error)?;
+                                let event_id = api_token_event_id(&rq, &app_state).await?;
                                 let mount_point = open_event(app_state, event_id, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(OpenEventResult { event_id, mount_point }.to_rpcvalue())
@@ -453,8 +601,7 @@ pub(crate) async fn request_handler(
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
-                            let role = caller_event_role(&rq, &app_state, p.event_id).await;
-                            m.resolve(owner_or_api_token_method_rights(method, EVENTCTL_ROOT_METHODS, role), async move || {
+                            m.resolve(EVENTCTL_ROOT_METHODS, async move || {
                                 let api_token = app_state.event_api_token(p.event_id).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(RpcValue::from(api_token))
@@ -465,27 +612,35 @@ pub(crate) async fn request_handler(
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
-                            let role = caller_event_role(&rq, &app_state, p.event_id).await;
-                            m.resolve(owner_only_method_rights(method, EVENTCTL_ROOT_METHODS, role), async move || {
+                            m.resolve(EVENTCTL_ROOT_METHODS, async move || {
                                 let res = State::update_event_record(&app_state, p.event_id, p.change, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(res)
                             })
                         },
                         METH_DELETE_EVENT => {
-                            let p = match ApiTokenParam::try_from_rpcvalue(rq.param().unwrap_or_default()) {
+                            let p = match EventIdParam::try_from_rpcvalue(rq.param().unwrap_or_default()) {
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let event_id = State::api_token_to_event_id(&app_state, &p.api_token).await
-                                    .map_err(anyhow_to_rpc_error)?;
-                                if !matches!(caller_event_role(&rq, &app_state, event_id).await, Some(EventRole::Owner(_) | EventRole::Admin(_))) {
-                                    return Err(permission_denied("Only the event owner or an admin can delete the event"));
-                                }
-                                let was_deleted = State::delete_event(&app_state, event_id, client_cmd_tx).await
+                                let was_deleted = State::delete_event(&app_state, p.event_id, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(RpcValue::from(was_deleted))
+                            })
+                        },
+                        METH_PUSH_READ_CARD => {
+                            let card = match ReadCard::try_from_rpcvalue(rq.param().unwrap_or_default())
+                                .and_then(|card| card.validate().map(|_| card)) {
+                                Ok(card) => card,
+                                Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
+                            };
+                            m.resolve(EVENTCTL_ROOT_METHODS, async move || {
+                                let event_id = api_token_event_id(&rq, &app_state).await?;
+                                open_event(app_state.clone(), event_id, client_cmd_tx.clone()).await
+                                    .map_err(anyhow_to_rpc_error)?;
+                                let user_id = sanitize_user_id(&rq).map(str::to_string);
+                                push_read_card(&app_state, event_id, card, user_id, &client_cmd_tx).await
                             })
                         },
                         METH_LIST_EVENTS => m.resolve(EVENTCTL_ROOT_METHODS, async move || {
@@ -493,69 +648,12 @@ pub(crate) async fn request_handler(
                                 .map_err(anyhow_to_rpc_error)?;
                             Ok(ListEventsResult { events }.to_rpcvalue())
                         }),
-                        METH_PUSH_READ_CARD => {
-                            let p = match PushReadCardParam::try_from_rpcvalue(rq.param().unwrap_or_default())
-                                .and_then(|p| p.card.validate().map(|_| p)) {
-                                Ok(params) => params,
-                                Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
-                            };
-                            m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let event_id = State::api_token_to_event_id(&app_state, &p.api_token).await
-                                    .map_err(anyhow_to_rpc_error)?;
-                                open_event(app_state.clone(), event_id, client_cmd_tx.clone()).await
-                                    .map_err(anyhow_to_rpc_error)?;
-                                let user_id = sanitize_user_id(&rq).map(str::to_string);
-                                push_read_card(&app_state, event_id, p.card, user_id, &client_cmd_tx).await
-                            })
-                        },
                         _ => err_unresolved_request(),
                     }
                 }
             }
         }
         EventCtlNode::Event(event_id) => {
-            const METH_EVENT_UPDATE_LATE_ENTRY: &str = "updateLateEntry";
-            const METH_EVENT_UPDATE_RUN: &str = "updateRun";
-            const METH_EVENT_TRANSACTION_BATCH: &str = "transactionBatch";
-            const METH_EVENT_UPDATE_COMPETITOR: &str = "updateCompetitor";
-            const METH_EVENT_CLOSE: &str = "close";
-            const METH_SET_EVENT_DB_MODE: &str = "setEventDbMode";
-            const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR,
-                META_METHOD_LS,
-                MetaMethod::new_static(
-                    METH_EVENT_UPDATE_LATE_ENTRY, Flags::UserIDRequired, AccessLevel::Read, LateEntryParams::RPC_TYPE_STR, "b|i", &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Write, RunChange::RPC_TYPE_STR, "b|i", &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_EVENT_UPDATE_COMPETITOR, Flags::UserIDRequired, AccessLevel::Write, CompetitorChange::RPC_TYPE_STR, "b|i", &[], "",
-                ),
-                MetaMethod::new_static(
-                    // like updateRun and updateCompetitor, but all the changes are done in a single transaction
-                    METH_EVENT_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Write, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
-                ),
-                MetaMethod::new_static(
-                    // only the owner, the API token holder (QuickEvent) or a user with Service access can close the event
-                    METH_EVENT_CLOSE, Flags::UserIDRequired, AccessLevel::Service, "",  "", &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_EVENT_IS_OPEN, Flags::IsGetter, AccessLevel::Read, "", bool::RPC_TYPE_STR,
-                    &[(SIG_EVENT_IS_OPEN_CHNG, Some(bool::RPC_TYPE_STR))], "",
-                ),
-                MetaMethod::new_static(
-                    METH_EVENT_DB_MODE, Flags::IsGetter, AccessLevel::Read, "", EventDbMode::RPC_TYPE_STR,
-                    &[(SIG_EVENT_DB_MODE_CHNG, Some(EventDbMode::RPC_TYPE_STR))], "",
-                ),
-                MetaMethod::new_static(
-                    // only user_id == event_owner, the API token holder (QuickEvent) or a user with Service access can change the database mode
-                    METH_SET_EVENT_DB_MODE, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Service, EventDbMode::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
-                ),
-            ];
 
             match Method::from_request(&rq) {
                 Method::Dir(dir) => dir.resolve(EVENTCTL_NODE_METHODS),
@@ -569,17 +667,19 @@ pub(crate) async fn request_handler(
                             let res = app_state.opened_event_status(event_id);
                             res.map(|status| status.to_rpcvalue()).map_err(anyhow_to_rpc_error)
                         }),
+                        METH_EVENT_LIST_METHODS => m.resolve(EVENTCTL_NODE_METHODS, async move || {
+                            // an unknown event is an error, the caller just would have no role otherwise
+                            app_state.event_record(event_id).await.map_err(anyhow_to_rpc_error)?;
+                            let role = caller_event_role(&rq, &app_state, event_id).await;
+                            Ok(list_methods(event_id, role, rq.access_level().unwrap_or_default()).to_rpcvalue())
+                        }),
                         METH_EVENT_UPDATE_LATE_ENTRY => {
                             let params = match LateEntryParams::try_from(rq.param().unwrap_or_default()) {
                                 Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!(err)),
                             };
-                            let role = caller_event_role(&rq, &app_state, event_id).await;
                             m.resolve(EVENTCTL_NODE_METHODS, async move || {
-                                let Some(role) = role.filter(|role| *role != EventRole::Other) else {
-                                    return Err::<RpcValue, _>(permission_denied("Late entries cannot be made by unauthorized users"));
-                                };
-                                let Some(user_id) = role.user_id().or_else(|| sanitize_user_id(&rq)).map(str::to_string) else {
+                                let Some(user_id) = sanitize_user_id(&rq).map(str::to_string) else {
                                     return Err(str_to_rpc_error("user id is required"));
                                 };
                                 app_state.opened_event_status(event_id).map_err(anyhow_to_rpc_error)?;
@@ -592,7 +692,8 @@ pub(crate) async fn request_handler(
                                     return append_late_entry_update(&app_state, event_id, params, user_id, &client_cmd_tx).await;
                                 }
                                 let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
-                                check_late_entry_change(&qxsql, &params, &role).await?;
+                                let is_organizer = caller_event_role(&rq, &app_state, event_id).await.is_some_and(|role| role >= EventRole::Organizer);
+                                check_late_entry_change(&qxsql, &params, &user_id, is_organizer).await?;
                                 write_late_entry_change(&qxsql, params, user_id, chrono::Utc::now().fixed_offset()).await
                             })
                         },
@@ -601,8 +702,7 @@ pub(crate) async fn request_handler(
                                 Ok(change) => change,
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!("{err}")),
                             };
-                            let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await;
-                            m.resolve(rights, async move || {
+                            m.resolve(EVENTCTL_NODE_METHODS, async move || {
                                 let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
                                 update_run(sql_api.as_ref(), change).await
                                     .map_err(anyhow_to_rpc_error)
@@ -613,8 +713,7 @@ pub(crate) async fn request_handler(
                                 Ok(change) => change,
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!("{err}")),
                             };
-                            let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await;
-                            m.resolve(rights, async move || {
+                            m.resolve(EVENTCTL_NODE_METHODS, async move || {
                                 let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
                                 update_competitor(sql_api.as_ref(), change).await
                                     .map_err(anyhow_to_rpc_error)
@@ -625,8 +724,7 @@ pub(crate) async fn request_handler(
                                 Ok(param) => param,
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, anyhow::anyhow!(err)),
                             };
-                            let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await;
-                            m.resolve(rights, async move || {
+                            m.resolve(EVENTCTL_NODE_METHODS, async move || {
                                 let sql_api = master_db_sql_api(event_id, app_state, client_cmd_tx).await?;
                                 update_batch(sql_api.as_ref(), param).await
                                     .map(|ids| ids.to_rpcvalue())
@@ -634,7 +732,7 @@ pub(crate) async fn request_handler(
                                     .map_err(|err| str_to_rpc_error(&format!("{err:#}")))
                             })
                         },
-                        METH_EVENT_CLOSE => m.resolve(escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), EVENTCTL_NODE_METHODS).await, async move || {
+                        METH_EVENT_CLOSE => m.resolve(EVENTCTL_NODE_METHODS, async move || {
                             let res = State::close_event(&app_state, event_id, client_cmd_tx.clone()).await;
                             res.map_err(anyhow_to_rpc_error)
                         }),
@@ -651,8 +749,7 @@ pub(crate) async fn request_handler(
                                 Ok(db_mode) => db_mode,
                                 Err(err) => return resolve_error(&m, EVENTCTL_NODE_METHODS, err),
                             };
-                            let role = caller_event_role(&rq, &app_state, event_id).await;
-                            m.resolve(owner_or_api_token_method_rights(method, EVENTCTL_NODE_METHODS, role), async move || {
+                            m.resolve(EVENTCTL_NODE_METHODS, async move || {
                                 State::set_event_db_mode(&app_state, event_id, db_mode, client_cmd_tx).await
                                     .map_err(anyhow_to_rpc_error)
                             })
@@ -663,40 +760,9 @@ pub(crate) async fn request_handler(
             }
         }
         EventCtlNode::EventConfig(event_id, path) => {
-            crate::qe::eventconfignode::resolve_event_config_request(rq, event_id, path, app_state.clone(), client_cmd_tx).await
+            eventconfignode::resolve_event_config_request(rq, event_id, path, app_state.clone(), client_cmd_tx).await
         }
         EventCtlNode::EventSqlApi(event_id) => {
-            const METH_SQL_QUERY: &str = "query";
-            const METH_SQL_EXEC: &str = "exec";
-            const METH_SQL_CREATE: &str = "create";
-            const METH_SQL_READ: &str = "read";
-            const METH_SQL_UPDATE: &str = "update";
-            const METH_SQL_DELETE: &str = "delete";
-            const METH_SQL_TRANSACTION_BATCH: &str = "transactionBatch";
-            const EVENTCTL_SQL_NODE_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR, META_METHOD_LS,
-                MetaMethod::new_static(
-                    METH_SQL_QUERY, Flags::None, AccessLevel::Read, QUERY_PARAMS, QUERY_RESULT, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_SQL_EXEC, Flags::UserIDRequired, AccessLevel::Write, EXEC_PARAMS, EXEC_RESULT, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_SQL_CREATE, Flags::UserIDRequired, AccessLevel::Write, CREATE_PARAMS, CREATE_RESULT, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_SQL_READ, Flags::None, AccessLevel::Read, READ_PARAMS, READ_RESULT, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_SQL_UPDATE, Flags::UserIDRequired, AccessLevel::Write, UPDATE_PARAMS, UPDATE_RESULT, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_SQL_DELETE, Flags::UserIDRequired, AccessLevel::Write, DELETE_PARAMS, DELETE_RESULT, &[], "",
-                ),
-                MetaMethod::new_static(
-                    METH_SQL_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Write, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
-                ),
-            ];
 
             let methods = EVENTCTL_SQL_NODE_METHODS;
             match Method::from_request(&rq) {
@@ -704,9 +770,8 @@ pub(crate) async fn request_handler(
                 Method::Ls(ls) => ls.resolve(methods, async move || Ok(vec![])),
                 Method::Other(m) => {
                     let method = m.method();
-                    let rights = escalate_event_owner_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods);
                     match method {
-                        METH_SQL_QUERY => m.resolve(rights.await, async move || {
+                        METH_SQL_QUERY => m.resolve(methods, async move || {
                             let query = QueryAndParams::try_from(rq.param().unwrap_or_default())
                                 .map_err(|err| str_to_rpc_error(&err))?;
                             let sql_api = LocalEventSqlApi::new(event_id, app_state, client_cmd_tx);
@@ -714,7 +779,7 @@ pub(crate) async fn request_handler(
                                 .map(|res| res.to_rpcvalue())
                                 .map_err(anyhow_to_rpc_error)
                         }),
-                        METH_SQL_EXEC => m.resolve(rights.await, async move || {
+                        METH_SQL_EXEC => m.resolve(methods, async move || {
                             let query = QueryAndParams::try_from(rq.param().unwrap_or_default())
                                 .map_err(|err| str_to_rpc_error(&err))?;
                             let sql_api = LocalEventSqlApi::new(event_id, app_state, client_cmd_tx);
@@ -722,7 +787,7 @@ pub(crate) async fn request_handler(
                                 .map(|res| res.to_rpcvalue())
                                 .map_err(anyhow_to_rpc_error)
                         }),
-                        METH_SQL_CREATE => m.resolve(rights.await, async move || {
+                        METH_SQL_CREATE => m.resolve(methods, async move || {
                             let param = RecInsertParam::try_from(rq.param().unwrap_or_default())
                                 .map_err(|err| str_to_rpc_error(&err))?;
                             let sql_api = LocalEventSqlApi::new(event_id, app_state, client_cmd_tx);
@@ -730,7 +795,7 @@ pub(crate) async fn request_handler(
                                 .map(|res| res.to_rpcvalue())
                                 .map_err(anyhow_to_rpc_error)
                         }),
-                        METH_SQL_READ => m.resolve(rights.await, async move || {
+                        METH_SQL_READ => m.resolve(methods, async move || {
                             let param = RecReadParam::try_from(rq.param().unwrap_or_default())
                                 .map_err(|err| str_to_rpc_error(&err))?;
                             let fields = qxsql::string_list_to_ref_vec(&param.fields);
@@ -739,7 +804,7 @@ pub(crate) async fn request_handler(
                                 .map(|res| res.to_rpcvalue())
                                 .map_err(anyhow_to_rpc_error)
                         }),
-                        METH_SQL_UPDATE => m.resolve(rights.await, async move || {
+                        METH_SQL_UPDATE => m.resolve(methods, async move || {
                             let param = RecUpdateParam::try_from(rq.param().unwrap_or_default())
                                 .map_err(|err| str_to_rpc_error(&err))?;
                             let sql_api = LocalEventSqlApi::new(event_id, app_state, client_cmd_tx);
@@ -747,7 +812,7 @@ pub(crate) async fn request_handler(
                                 .map(|res| res.to_rpcvalue())
                                 .map_err(anyhow_to_rpc_error)
                         }),
-                        METH_SQL_DELETE => m.resolve(rights.await, async move || {
+                        METH_SQL_DELETE => m.resolve(methods, async move || {
                             let param = RecDeleteParam::try_from(rq.param().unwrap_or_default())
                                 .map_err(|err| str_to_rpc_error(&err))?;
                             let sql_api = LocalEventSqlApi::new(event_id, app_state, client_cmd_tx);
@@ -755,7 +820,7 @@ pub(crate) async fn request_handler(
                                 .map(|res| res.to_rpcvalue())
                                 .map_err(anyhow_to_rpc_error)
                         }),
-                        METH_SQL_TRANSACTION_BATCH => m.resolve(rights.await, async move || {
+                        METH_SQL_TRANSACTION_BATCH => m.resolve(methods, async move || {
                             let param = TransactionBatchParam::try_from(rq.param().unwrap_or_default())
                                 .map_err(|err| str_to_rpc_error(&err))?;
                             let sql_api = LocalEventSqlApi::new(event_id, app_state, client_cmd_tx);
@@ -770,14 +835,6 @@ pub(crate) async fn request_handler(
             }
         }
         EventCtlNode::PushEventDbFileNode(event_id) => {
-            const METH_PUSH_DB_COMMIT: &str = "commit";
-            const PUSH_EVENT_DB_FILE_NODE_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR, META_METHOD_LS, META_FILE_STAT, META_FILE_SIZE, META_FILE_CRC, META_FILE_SHA1, META_FILE_READ, META_FILE_WRITE, META_FILE_TRUNCATE, META_FILE_APPEND,
-                MetaMethod::new_static(
-                    // param is SHA-1 of the uncompressed database
-                    METH_PUSH_DB_COMMIT, Flags::UserIDRequired, AccessLevel::Service, "b(20)", "n", &[], "",
-                ),
-            ];
 
             let methods = PUSH_EVENT_DB_FILE_NODE_METHODS;
             match Method::from_request(&rq) {
@@ -785,19 +842,18 @@ pub(crate) async fn request_handler(
                 Method::Ls(ls) => ls.resolve(methods, async move || Ok(vec![])),
                 Method::Other(m) => {
                     let method = m.method();
-                    let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods);
                     if method == METH_PUSH_DB_COMMIT {
                         let expected_sha1 = match parse_sha1_param(rq.param().unwrap_or_default()) {
                             Ok(expected_sha1) => expected_sha1,
                             Err(err) => return resolve_error(&m, methods, err),
                         };
-                        return m.resolve(rights.await, async move || {
+                        return m.resolve(methods, async move || {
                             State::commit_pushed_event_db(app_state, event_id, expected_sha1, client_cmd_tx).await
                                 .map_err(anyhow_to_rpc_error)?;
                             Ok(RpcValue::null())
                         });
                     }
-                    filenode::resolve_op(&m, &rq, methods, rights, async move |op| {
+                    filenode::resolve_op(&m, &rq, methods, async move |op| {
                         // commit holds the lifecycle write lock, so it cannot move the file under a running modification
                         let _commit_guard = if op.modifies_file() { Some(app_state.lock_lifecycle_shared().await) } else { None };
                         let file = pushed_event_db_file(event_id);
@@ -807,38 +863,9 @@ pub(crate) async fn request_handler(
             }
         }
         EventCtlNode::QxChangesFeedNode(event_id) => {
-            const QXCHANGES_FEED_NODE_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR, META_METHOD_LS, META_FEED_LAST_ID, META_FEED_COUNT, META_FEED_READ, META_FEED_TRIM,
-            ];
             resolve_feed_request(rq, app_state, event_id, QXCHANGES_FEED_NODE_METHODS).await
         }
         EventCtlNode::PullEventDbFileNode(event_id) => {
-            const METH_PULL_DB_SNAPSHOT: &str = "snapshot";
-            const METH_PULL_DB_SNAPSHOT_NOW: &str = "snapshotNow";
-            /// Fields added to the standard file node stat, which uses keys up to 6
-            const STAT_SNAPSHOT_AGE_MSEC: i32 = 7;
-            const STAT_SNAPSHOT_GENERATION: i32 = 8;
-            const PULL_EVENT_DB_FILE_NODE_METHODS: &[MetaMethod] = &[
-                META_METHOD_DIR, META_METHOD_LS,
-                MetaMethod::new_static(
-                    filenode::METH_STAT, filenode::USER_ID_GETTER, AccessLevel::Service, "n", filenode::STAT_RESULT, &[],
-                    "Standard file stat with the snapshot age in msec (key 7) and generation (key 8)",
-                ),
-                META_FILE_SIZE, META_FILE_CRC, META_FILE_SHA1,
-                MetaMethod::new_static(
-                    filenode::METH_READ, filenode::USER_ID_LARGE_RESULT, AccessLevel::Service,
-                    "[i(0,):offset,i(0,):size,i:generation]", filenode::READ_RESULT, &[],
-                    "Fails if the snapshot is not of the given generation, see the snapshot method",
-                ),
-                MetaMethod::new_static(
-                    METH_PULL_DB_SNAPSHOT, Flags::UserIDRequired, AccessLevel::Service, "n", "i", &[],
-                    "Creates DB snapshot, or postpones expiration of the existing one. Returns its generation. The snapshot expires when it is not used for 30 sec.",
-                ),
-                MetaMethod::new_static(
-                    METH_PULL_DB_SNAPSHOT_NOW, Flags::UserIDRequired, AccessLevel::Service, "n", "i", &[],
-                    "Creates new DB snapshot even if the existing one is being used. Returns its generation.",
-                ),
-            ];
             let methods = PULL_EVENT_DB_FILE_NODE_METHODS;
             let mut rq = rq;
             let generation = take_read_generation(&mut rq);
@@ -848,27 +875,24 @@ pub(crate) async fn request_handler(
                 Method::Other(m) => {
                     let method = m.method();
                     if method == METH_PULL_DB_SNAPSHOT_NOW {
-                        let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods).await;
-                        return m.resolve(rights, async move || {
+                        return m.resolve(methods, async move || {
                             State::snapshot_event_db_now(app_state, event_id).await
                                 .map(RpcValue::from)
                                 .map_err(anyhow_to_rpc_error)
                         });
                     }
-                    let rights = escalate_logged_in_user_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods);
                     let generation = match generation {
                         Ok(generation) => generation,
-                        // with the caller's rights, so they get this error instead of a denied permission
-                        Err(err) => return m.resolve(rights.await, async move || Err::<RpcValue, _>(anyhow_to_rpc_error(err))),
+                        Err(err) => return m.resolve(methods, async move || Err::<RpcValue, _>(anyhow_to_rpc_error(err))),
                     };
                     if method == METH_PULL_DB_SNAPSHOT {
-                        return m.resolve(rights.await, async move || {
+                        return m.resolve(methods, async move || {
                             State::snapshot_event_db(app_state, event_id).await
                                 .map(RpcValue::from)
                                 .map_err(anyhow_to_rpc_error)
                         });
                     }
-                    filenode::resolve_op(&m, &rq, methods, rights, async move |op| {
+                    filenode::resolve_op(&m, &rq, methods, async move |op| {
                         let event_snapshot = app_state.event_db_snapshot(event_id);
                         let now = std::time::Instant::now();
                         // held until the operation is done, so the file cannot be replaced meanwhile
@@ -917,8 +941,7 @@ async fn resolve_feed_request(rq: RpcMessage, app_state: SharedAppState, event_i
                 Some(Err(err)) => return resolve_error(&m, methods, err),
                 None => return err_unresolved_request(),
             };
-            let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), m.method().to_owned(), methods).await;
-            m.resolve(rights, async move || {
+            m.resolve(methods, async move || {
                 let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
                 let db = event.use_qefeed_db().await.map_err(anyhow_to_rpc_error)?;
                 let result = match op {
@@ -1169,11 +1192,11 @@ fn late_entry_target(late_entry: &LateEntry) -> (&'static str, i64) {
     }
 }
 
-/// Checks that the caller with `role` may make the late entry change in `params`:
+/// Checks that the user may make the late entry change in `params`:
 /// - an existing change can be changed or dropped only by its author or an event organizer, and only while Pending,
 /// - a change stays about the same run or class,
 /// - late entries can be made only for an existing stage that is not run yet, not before the event's current stage.
-async fn check_late_entry_change(qxsql: &LocalEventSqlApi, params: &LateEntryParams, role: &EventRole) -> Result<(), RpcError> {
+async fn check_late_entry_change(qxsql: &LocalEventSqlApi, params: &LateEntryParams, user_id: &str, is_organizer: bool) -> Result<(), RpcError> {
     let stage = if let Some(change_id) = params.change_id {
         let result = qxsql.query(
             "SELECT user_id, status, stage_id, foreign_table, foreign_id FROM qxchanges WHERE id = :id AND data_type = 'LateEntry'",
@@ -1183,11 +1206,7 @@ async fn check_late_entry_change(qxsql: &LocalEventSqlApi, params: &LateEntryPar
             return Err(str_to_rpc_error(&format!("Late entry {change_id} does not exist")));
         };
         let column = |ix: usize| row.get(ix).unwrap_or(&DbValue::Null);
-        let is_author_or_organizer = match role {
-            EventRole::LoggedInCompetitor(email) => column(0).as_str() == Some(email.as_str()),
-            EventRole::Other => false,
-            EventRole::Owner(_) | EventRole::Admin(_) | EventRole::ApiTokenHolder | EventRole::Organizer(_) => true,
-        };
+        let is_author_or_organizer = is_organizer || column(0).as_str() == Some(user_id);
         if !is_author_or_organizer {
             return Err(permission_denied("Only the author or an event organizer can change a late entry"));
         }
@@ -1304,9 +1323,25 @@ mod tests {
         assert_eq!(params.to_rpcvalue().to_cpon(), r#"{"event_id":42}"#);
         assert!(EventIdParam::try_from_rpcvalue(&RpcValue::from_cpon("42").unwrap()).is_err());
         assert_eq!(EventIdParam::RPC_TYPE_STR, "{i:event_id}");
+    }
 
-        let params = ApiTokenParam::try_from_rpcvalue(&RpcValue::from_cpon(r#"{"api_token":"tok"}"#).unwrap()).unwrap();
-        assert_eq!(params.api_token, "tok");
-        assert_eq!(params.to_rpcvalue().to_cpon(), r#"{"api_token":"tok"}"#);
+    #[test]
+    fn every_method_requires_a_role() {
+        for (path, node) in EventCtlNode::all(1) {
+            for mm in node.methods().iter().filter(|mm| !is_dir_or_ls(mm)) {
+                let role = node.required_role(&mm.name).unwrap_or_else(|| panic!("{path}:{} has no role", mm.name));
+                // the broker sends the user ID only for such a method
+                assert!(role == EventRole::Anyone || mm.flags.contains(Flags::UserIDRequired), "{path}:{} is not UserIDRequired", mm.name);
+                let access = if mm.name == METH_CREATE_EVENT { AccessLevel::Write } else { AccessLevel::Read };
+                assert_eq!(mm.access, access, "{path}:{}", mm.name);
+            }
+            assert_eq!(node.required_role("unknown"), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn roles_are_ordered() {
+        use EventRole::*;
+        assert!([Anyone, LoggedIn, Organizer, TokenHolder, Owner, SuperUser].is_sorted_by(|a, b| a < b));
     }
 }

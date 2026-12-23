@@ -316,18 +316,18 @@ pub const READ_DEFAULT_COUNT: i64 = 1000;
 pub const TRIM_PARAM: &str = "i(0,)";
 
 pub const META_FEED_LAST_ID: MetaMethod = MetaMethod::new_static(
-    METH_LAST_ID, Flags::IsGetter.union(Flags::UserIDRequired), AccessLevel::Service, "n", LAST_ID_RESULT,
+    METH_LAST_ID, Flags::IsGetter.union(Flags::UserIDRequired), AccessLevel::Read, "n", LAST_ID_RESULT,
     &[(SIG_LAST_ID_CHNG, Some(LAST_ID_RESULT))], "",
 );
 pub const META_FEED_COUNT: MetaMethod = MetaMethod::new_static(
-    METH_COUNT, Flags::IsGetter.union(Flags::UserIDRequired), AccessLevel::Service, "n", "i(0,)", &[], "",
+    METH_COUNT, Flags::IsGetter.union(Flags::UserIDRequired), AccessLevel::Read, "n", "i(0,)", &[], "",
 );
 pub const META_FEED_READ: MetaMethod = MetaMethod::new_static(
-    METH_READ, Flags::LargeResultHint.union(Flags::UserIDRequired), AccessLevel::Service, READ_PARAM,
+    METH_READ, Flags::LargeResultHint.union(Flags::UserIDRequired), AccessLevel::Read, READ_PARAM,
     const_format::concatcp!("[", QxChangeFeedRecord::RPC_TYPE_STR, "]"), &[], "",
 );
 pub const META_FEED_TRIM: MetaMethod = MetaMethod::new_static(
-    METH_TRIM, Flags::UserIDRequired, AccessLevel::Service, TRIM_PARAM, "i", &[], "",
+    METH_TRIM, Flags::UserIDRequired, AccessLevel::Read, TRIM_PARAM, "i", &[], "",
 );
 
 /// Operation of a record log node, the record oriented counterpart of [`crate::filenode::FileOp`].

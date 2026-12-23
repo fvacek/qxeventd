@@ -41,28 +41,28 @@ pub const USER_ID_GETTER: Flags = Flags::IsGetter.union(Flags::UserIDRequired);
 pub const USER_ID_LARGE_RESULT: Flags = Flags::LargeResultHint.union(Flags::UserIDRequired);
 
 pub const META_FILE_STAT: MetaMethod = MetaMethod::new_static(
-    METH_STAT, USER_ID_GETTER, AccessLevel::Service, "n", STAT_RESULT, &[], "",
+    METH_STAT, USER_ID_GETTER, AccessLevel::Read, "n", STAT_RESULT, &[], "",
 );
 pub const META_FILE_SIZE: MetaMethod = MetaMethod::new_static(
-    METH_SIZE, USER_ID_GETTER, AccessLevel::Service, "n", SIZE_RESULT, &[], "",
+    METH_SIZE, USER_ID_GETTER, AccessLevel::Read, "n", SIZE_RESULT, &[], "",
 );
 pub const META_FILE_CRC: MetaMethod = MetaMethod::new_static(
-    METH_CRC, Flags::UserIDRequired, AccessLevel::Service, RANGE_PARAM, CRC_RESULT, &[], "",
+    METH_CRC, Flags::UserIDRequired, AccessLevel::Read, RANGE_PARAM, CRC_RESULT, &[], "",
 );
 pub const META_FILE_SHA1: MetaMethod = MetaMethod::new_static(
-    METH_SHA1, Flags::UserIDRequired, AccessLevel::Service, RANGE_PARAM, SHA1_RESULT, &[], "",
+    METH_SHA1, Flags::UserIDRequired, AccessLevel::Read, RANGE_PARAM, SHA1_RESULT, &[], "",
 );
 pub const META_FILE_READ: MetaMethod = MetaMethod::new_static(
-    METH_READ, USER_ID_LARGE_RESULT, AccessLevel::Service, READ_PARAM, READ_RESULT, &[], "",
+    METH_READ, USER_ID_LARGE_RESULT, AccessLevel::Read, READ_PARAM, READ_RESULT, &[], "",
 );
 pub const META_FILE_WRITE: MetaMethod = MetaMethod::new_static(
-    METH_WRITE, Flags::UserIDRequired, AccessLevel::Service, WRITE_PARAM, "n", &[], "",
+    METH_WRITE, Flags::UserIDRequired, AccessLevel::Read, WRITE_PARAM, "n", &[], "",
 );
 pub const META_FILE_TRUNCATE: MetaMethod = MetaMethod::new_static(
-    METH_TRUNCATE, Flags::UserIDRequired, AccessLevel::Service, TRUNCATE_PARAM, "n", &[], "",
+    METH_TRUNCATE, Flags::UserIDRequired, AccessLevel::Read, TRUNCATE_PARAM, "n", &[], "",
 );
 pub const META_FILE_APPEND: MetaMethod = MetaMethod::new_static(
-    METH_APPEND, Flags::UserIDRequired, AccessLevel::Service, APPEND_PARAM, "n", &[], "",
+    METH_APPEND, Flags::UserIDRequired, AccessLevel::Read, APPEND_PARAM, "n", &[], "",
 );
 
 
@@ -155,12 +155,11 @@ pub enum FileOp {
 }
 
 /// Resolves a file node method listed in `methods`, so a read only node just omits the methods
-/// modifying the file. `rights` is awaited only for a valid request.
+/// modifying the file.
 pub async fn resolve_op<F, Fut>(
     m: &MethodResolver,
     rq: &RpcMessage,
     methods: &'static [MetaMethod],
-    rights: impl Future<Output = Vec<MetaMethod>>,
     execute: F,
 ) -> RequestHandlerResult
 where
@@ -176,7 +175,7 @@ where
         Some(Err(err)) => return resolve_error(m, methods, err),
         None => return err_unresolved_request(),
     };
-    m.resolve(rights.await, async move || execute(op).await.map_err(anyhow_to_rpc_error))
+    m.resolve(methods, async move || execute(op).await.map_err(anyhow_to_rpc_error))
 }
 
 fn to_unsigned(name: &str, value: i64) -> anyhow::Result<u64> {

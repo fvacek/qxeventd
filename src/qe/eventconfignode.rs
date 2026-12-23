@@ -5,22 +5,22 @@ use shvproto::{RpcValue, Value};
 use shvrpc::{RpcMessage, metamethod::{AccessLevel, Flags, MetaMethod}};
 
 use super::{EventConfig, KEY_COUNTRY, KEY_CURRENT_STAGE, KEY_DATE, KEY_DIRECTOR, KEY_MAIN_REFEREE, KEY_NAME, KEY_PLACE, KEY_STAGE_COUNT, KEY_TIME, normalize_date, normalize_time, stage_start_date_time_key};
-use crate::eventctlnode::{escalate_owner_or_api_token_rights, sanitize_user_id};
+use crate::eventctlnode::sanitize_user_id;
 use crate::eventsqlapi::LocalEventSqlApi;
 use crate::rpctype::RpcTypeStr;
 use crate::rpcvalueext::RpcValueExt;
 use crate::{anyhow_to_rpc_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{EventDbMode, EventId, SharedAppState};
 
-const METH_GET: &str = "get";
-const METH_SET: &str = "set";
+pub(crate) const METH_GET: &str = "get";
+pub(crate) const METH_SET: &str = "set";
 const SIG_CHNG: &str = "chng";
 
 const EVENT_FIELDS: &[&str] = &["name", "place", "country", "stageCount", "currentStage", "date", "time", "director", "mainReferee", "stages"];
 const STAGE_FIELDS: &[&str] = &["startDateTime"];
 
 const DIR_NODE_METHODS: &[MetaMethod] = &[META_METHOD_DIR, META_METHOD_LS];
-const ROOT_NODE_METHODS: &[MetaMethod] = &[
+pub(crate) const ROOT_NODE_METHODS: &[MetaMethod] = &[
     META_METHOD_DIR,
     META_METHOD_LS,
     MetaMethod::new_static(METH_GET, Flags::IsGetter, AccessLevel::Read, "", EventConfig::RPC_TYPE_STR, &[(SIG_CHNG, Some(EventConfig::RPC_TYPE_STR))], ""),
@@ -35,13 +35,12 @@ macro_rules! value_node_methods {
                 METH_GET, Flags::IsGetter, AccessLevel::Read, "", $type, &[(SIG_CHNG, Some($type))], "",
             ),
             MetaMethod::new_static(
-                // user with Write access, the event owner or the API token holder (QuickEvent) can change the event config
-                METH_SET, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Write, $type, "", &[], "",
+                METH_SET, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Read, $type, "", &[], "",
             ),
         ]
     };
 }
-const STRING_NODE_METHODS: &[MetaMethod] = value_node_methods!("s");
+pub(crate) const STRING_NODE_METHODS: &[MetaMethod] = value_node_methods!("s");
 const INT_NODE_METHODS: &[MetaMethod] = value_node_methods!("i");
 const DATETIME_NODE_METHODS: &[MetaMethod] = value_node_methods!("t");
 
@@ -237,9 +236,8 @@ pub(crate) async fn resolve_event_config_request(rq: RpcMessage, event_id: Event
             match method {
                 METH_GET => m.resolve(methods, async move || Ok(node.get(&config))),
                 METH_SET => {
-                    let rights = escalate_owner_or_api_token_rights(&rq, app_state.clone(), Some(event_id), method.to_owned(), methods).await;
                     let issuer = sanitize_user_id(&rq).map(str::to_owned);
-                    m.resolve(rights, async move || {
+                    m.resolve(methods, async move || {
                         let db_mode = app_state.event_db_mode(event_id).await.map_err(anyhow_to_rpc_error)?;
                         if db_mode != EventDbMode::Master {
                             return Err(str_to_rpc_error(&format!("Event config can be set only in Master DB mode, current mode: {db_mode:?}")));
