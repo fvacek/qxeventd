@@ -2285,7 +2285,7 @@ fn read_card_cpon(card_number: i64) -> String {
 }
 
 fn push_read_card_request(api_token: &str, card: &str, user: &str) -> RpcMessage {
-    with_api_token(request("eventctl", "pushReadCard", card, user, AccessLevel::Write), api_token)
+    with_api_token(request("eventctl", "pushReadCard", card, user, AccessLevel::Read), api_token)
 }
 
 #[test]
@@ -2314,7 +2314,7 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
         let card = read_card_cpon(1);
         let push = |api_token: &str, card: &str, user: &str| push_read_card_request(api_token, card, user);
         assert_error_contains(client.call(push("invalid", &card, "reader")).await, "API token not found");
-        assert_error_contains(client.call(request("eventctl", "pushReadCard", &card, "reader", AccessLevel::Write)).await, "qx_api_token");
+        assert_error_contains(client.call(request("eventctl", "pushReadCard", &card, "reader", AccessLevel::Read)).await, "qx_api_token");
         assert_permission_denied(client.call(push(&api_token, &card, "bob")).await);
         client.call(push(&api_token, "", "reader")).await.expect_err("missing card");
         client.call(push(&api_token, r#"{"cardNumber":1}"#, "reader")).await.expect_err("incomplete card");
@@ -2424,7 +2424,7 @@ fn list_methods_returns_minimal_roles() {
             }
         }
 
-        // createEvent and the methods which are not for Anyone need the Write access level
+        // createEvent and the methods which are not for Anyone, except pushReadCard, need the Write access level
         for (access, callable) in [(AccessLevel::Read, false), (AccessLevel::Write, true)] {
             let res = client.call(list("eve", access)).await.unwrap();
             let item = res.as_map()["methods"].as_list().iter().map(RpcValue::as_map).find(|item| item["method"].as_str() == "createEvent").unwrap().clone();
@@ -2432,7 +2432,11 @@ fn list_methods_returns_minimal_roles() {
         }
         let res = client.call(list("fanda", AccessLevel::Read)).await.unwrap();
         for item in res.as_map()["methods"].as_list().iter().map(RpcValue::as_map) {
-            let callable = item["min_role"].as_str() == "Anyone" && item["method"].as_str() != "createEvent";
+            let callable = match item["method"].as_str() {
+                "createEvent" => false,
+                "pushReadCard" => true,
+                _ => item["min_role"].as_str() == "Anyone",
+            };
             assert_eq!(item["callable"].as_bool(), callable, "{}:{}", item["path"], item["method"]);
         }
         // not even the owner can call them with Read

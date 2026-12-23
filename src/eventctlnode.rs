@@ -90,6 +90,7 @@ impl EventCtlNode {
     ///
     /// The methods for `Anyone` need the Read access level, the others need Write, which the broker
     /// grants to all authorized users. `createEvent` needs Write too, there is no event to have a role in yet.
+    /// `pushReadCard` needs Read only, it is authorized by the API token.
     fn required_role(&self, method: &str) -> Option<EventRole> {
         use EventRole::*;
         Some(match self {
@@ -243,7 +244,7 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
         // the API token in the request meta-data tells which event it is
         // opens the event, in Master DB mode the card is written to the event DB cards table and the cards ID is returned,
         // in Replica DB mode it is queued in the qxChangesFeed for QuickEvent and the feed record ID is returned
-        METH_PUSH_READ_CARD, Flags::UserIDRequired, AccessLevel::Write, ReadCard::RPC_TYPE_STR, "i", &[], "",
+        METH_PUSH_READ_CARD, Flags::UserIDRequired, AccessLevel::Read, ReadCard::RPC_TYPE_STR, "i", &[], "",
     ),
 ];
 
@@ -1326,7 +1327,12 @@ mod tests {
                 let role = node.required_role(&mm.name).unwrap_or_else(|| panic!("{path}:{} has no role", mm.name));
                 // the broker sends the user ID only for such a method
                 assert!(role == EventRole::Anyone || mm.flags.contains(Flags::UserIDRequired), "{path}:{} is not UserIDRequired", mm.name);
-                let access = if role == EventRole::Anyone && mm.name != METH_CREATE_EVENT { AccessLevel::Read } else { AccessLevel::Write };
+                let access = match mm.name.as_ref() {
+                    METH_CREATE_EVENT => AccessLevel::Write,
+                    METH_PUSH_READ_CARD => AccessLevel::Read,
+                    _ if role == EventRole::Anyone => AccessLevel::Read,
+                    _ => AccessLevel::Write,
+                };
                 assert_eq!(mm.access, access, "{path}:{}", mm.name);
             }
             assert_eq!(node.required_role("unknown"), None, "{path}");
