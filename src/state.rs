@@ -116,7 +116,7 @@ impl State {
         let mut record = EventRecord {
             // assigned by the DB, to_record() skips it
             id: 0,
-            db_mode: EventDbMode::Archived,
+            db_mode: EventDbMode::Master,
             name: String::new(),
             place: String::new(),
             date: default_event_date(),
@@ -124,19 +124,40 @@ impl State {
             owner: owner.clone(),
             stage_count: default_stage_count(),
             config: QxEventConfig::default(),
+            api_token: None,
         }.to_record();
         record.insert("api_token".to_string(), api_token.clone().into());
         let qxsql = LocalDbSqlApi::new(app_state.db_pool.clone(), rpc_client.clone());
         let event_id = qxsql.create_record_with_recchng("events", &record, Some(owner)).await?;
         let event_id = event_id.as_int().ok_or_else(|| anyhow!("Created event has non-integer id: {event_id}"))?;
+        // QuickEvent could not log in to the broker without the mount point, so do not leave such an event behind.
+        if let Err(err) = Self::set_qe_mount_point_in_broker(Some(event_id), &api_token, &rpc_client).await {
+            if let Err(e) = qxsql.delete_record_with_recchng("events", event_id.into(), None).await {
+                error!("Failed to delete event {event_id} created without broker mount point: {e}");
+            }
+            return Err(anyhow!("Failed to register mount point of event {event_id}: {err}"));
+        }
         info!("Created event {event_id}");
         Ok((event_id, api_token))
     }
 
     pub async fn update_event_record(app_state: &SharedAppState, event_id: EventId, mut record: EventRecordChange, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
-        let db_pool = app_state.db_pool.clone();
-        let orig_event_record = load_event_record_from_pool(&db_pool, event_id).await?;
-        let new_db_mode = record.db_mode.take().filter(|&db_mode| db_mode != orig_event_record.db_mode);
+        let EventRecordWithToken { record: orig_event_record, api_token } = load_event_from_pool(&app_state.db_pool, event_id).await?;
+        let orig_db_mode = orig_event_record.db_mode;
+        let new_db_mode = record.db_mode.take().filter(|&db_mode| db_mode != orig_db_mode);
+        // The mount point is updated first, so a broker failure leaves the DB untouched.
+        let db_mode = new_db_mode.unwrap_or(orig_db_mode);
+        Self::set_qe_mount_point_in_broker(mounted_event_id(event_id, db_mode), &api_token, &rpc_client).await?;
+        let result = Self::write_event_record(app_state, event_id, orig_db_mode, record, new_db_mode, &rpc_client).await;
+        if result.is_err() && new_db_mode.is_some() {
+            Self::restore_qe_mount_point_in_broker(event_id, orig_db_mode, &api_token, &rpc_client).await;
+        }
+        result
+    }
+
+    /// Writes the record and DB mode changes to the app DB and notifies clients, the broker mount point is not touched.
+    async fn write_event_record(app_state: &SharedAppState, event_id: EventId, orig_db_mode: EventDbMode, record: EventRecordChange, new_db_mode: Option<EventDbMode>, rpc_client: &ClientCommandSender) -> anyhow::Result<bool> {
+        let db_pool = &app_state.db_pool;
         let rec = record.to_record();
         let record_updated = if rec.is_empty() {
             false
@@ -145,29 +166,43 @@ impl State {
             qxsql.update_record_with_recchng("events", event_id.into(), &rec, None).await?
         };
         let db_mode_updated = match new_db_mode {
-            Some(new_db_mode) => Self::set_event_db_mode(app_state, event_id, new_db_mode, rpc_client.clone()).await,
+            Some(new_db_mode) => Self::write_event_db_mode(app_state, event_id, orig_db_mode, new_db_mode, rpc_client.clone()).await,
             None => Ok(false),
         };
-        // set_event_db_mode() emits eventRecordChng of an updated DB mode, so the record change is emitted once
+        // write_event_db_mode() emits eventRecordChng of an updated DB mode, so the record change is emitted once
         if record_updated && !matches!(db_mode_updated, Ok(true)) {
-            emit_event_record_chng(&db_pool, &rpc_client, event_id).await;
+            emit_event_record_chng(db_pool, rpc_client, event_id).await;
         }
         Ok(record_updated | db_mode_updated?)
     }
 
     pub async fn set_event_db_mode(app_state: &SharedAppState, event_id: EventId, db_mode: EventDbMode, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
-        let db_pool = app_state.db_pool.clone();
-        let EventRecordWithToken { record: orig_event_record, api_token } = load_event_from_pool(&db_pool, event_id).await?;
+        let EventRecordWithToken { record: orig_event_record, api_token } = load_event_from_pool(&app_state.db_pool, event_id).await?;
+        let orig_db_mode = orig_event_record.db_mode;
 
         // Update the broker mount point first, so a broker failure leaves the DB untouched.
-        // Replica mode needs the mount point, other modes must not have it.
-        let mount_event_id = |mode: EventDbMode| (mode == EventDbMode::Replica).then_some(event_id);
-        Self::register_qe_mount_point_in_broker(mount_event_id(db_mode), &api_token, rpc_client.clone()).await?;
-        if orig_event_record.db_mode == db_mode {
+        Self::set_qe_mount_point_in_broker(mounted_event_id(event_id, db_mode), &api_token, &rpc_client).await?;
+        if orig_db_mode == db_mode {
             // mount point re-synced, nothing to change in DB
             return Ok(false);
         }
+        let result = Self::write_event_db_mode(app_state, event_id, orig_db_mode, db_mode, rpc_client.clone()).await;
+        if result.is_err() {
+            Self::restore_qe_mount_point_in_broker(event_id, orig_db_mode, &api_token, &rpc_client).await;
+        }
+        result
+    }
 
+    /// Restores the mount point of the original DB mode, when the DB update failed.
+    async fn restore_qe_mount_point_in_broker(event_id: EventId, orig_db_mode: EventDbMode, api_token: &str, rpc_client: &ClientCommandSender) {
+        if let Err(e) = Self::set_qe_mount_point_in_broker(mounted_event_id(event_id, orig_db_mode), api_token, rpc_client).await {
+            error!("Event {event_id}: failed to restore broker mount point after DB update failure: {e}");
+        }
+    }
+
+    /// Writes the changed DB mode to the app DB and notifies clients, the broker mount point is not touched.
+    async fn write_event_db_mode(app_state: &SharedAppState, event_id: EventId, orig_db_mode: EventDbMode, db_mode: EventDbMode, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
+        let db_pool = app_state.db_pool.clone();
         let mut record = Record::new();
         record.insert("db_mode".to_string(), db_mode.as_record_value().into());
         let qxsql = LocalDbSqlApi::new(db_pool.clone(), rpc_client.clone());
@@ -175,7 +210,7 @@ impl State {
         if matches!(result, Ok(true)) {
             emit_event_db_mode_chng(&rpc_client, event_id, db_mode);
             emit_event_record_chng(&db_pool, &rpc_client, event_id).await;
-            if orig_event_record.db_mode == EventDbMode::Replica && db_mode == EventDbMode::Master {
+            if orig_db_mode == EventDbMode::Replica && db_mode == EventDbMode::Master {
                 // A closed event replays them when it is opened.
                 if app_state.is_event_open(event_id) {
                     replay_queued_changes_logged(app_state, event_id, &rpc_client).await;
@@ -183,14 +218,14 @@ impl State {
             }
             return Ok(true);
         }
-        // DB not updated, restore the mount point of the original mode.
-        if let Err(e) = Self::register_qe_mount_point_in_broker(mount_event_id(orig_event_record.db_mode), &api_token, rpc_client).await {
-            error!("Event {event_id}: failed to restore broker mount point after db_mode update failure: {e}");
-        }
         result
     }
 
-    async fn register_qe_mount_point_in_broker(event_id: Option<EventId>, api_token: &str, client_cmd_tx: ClientCommandSender) -> anyhow::Result<()> {
+    /// Registers the mount point of the event in the broker, or removes it if `event_id` is `None`.
+    /// QuickEvent logs in with the API token as its device ID and the broker rejects the login
+    /// of an unknown device ID, so the mount point is registered when the event is created
+    /// and removed when the event is archived or deleted.
+    async fn set_qe_mount_point_in_broker(event_id: Option<EventId>, api_token: &str, client_cmd_tx: &ClientCommandSender) -> anyhow::Result<()> {
         // The broker deletes the mount only when the second param item itself is null,
         // a map with null mountPoint is rejected.
         let mount = match event_id {
@@ -221,11 +256,6 @@ impl State {
 
     pub async fn event_db_mode(&self, event_id: EventId) -> anyhow::Result<EventDbMode> {
         Ok(self.event_record(event_id).await?.record.db_mode)
-    }
-
-    /// The API token of the event, QuickEvent uses it to access the event.
-    pub async fn event_api_token(&self, event_id: EventId) -> anyhow::Result<String> {
-        Ok(self.event_record(event_id).await?.api_token)
     }
 
     /// The event, if it is open.
@@ -431,9 +461,8 @@ impl State {
         // Load the record before closing the event, so a missing record does not leave it half deleted.
         let event = load_event_from_pool(&db_pool, event_id).await?;
         // Remove the broker mount point before the DB row, a broker failure aborts the deletion,
-        // so it can be retried. The removal is done regardless of db_mode, to clean up
-        // a stale mount point left by a failed mount point restore in set_event_db_mode().
-        Self::register_qe_mount_point_in_broker(None, &event.api_token, rpc_client.clone()).await
+        // so it can be retried.
+        Self::set_qe_mount_point_in_broker(None, &event.api_token, &rpc_client).await
             .map_err(|e| anyhow!("Failed to remove mount point of event {event_id}: {e}"))?;
         Self::close_event(app_state, event_id, rpc_client.clone()).await?;
         let qxsql = LocalDbSqlApi::new(db_pool, rpc_client);
@@ -506,6 +535,11 @@ async fn load_event_from_pool(db_pool: &async_sqlite::Pool, event_id: EventId) -
 
 async fn load_event_record_from_pool(db_pool: &async_sqlite::Pool, event_id: EventId) -> anyhow::Result<EventRecord> {
     load_event_from_pool(db_pool, event_id).await.map(|event| event.record)
+}
+
+/// Event ID to mount in the broker in `db_mode`, QuickEvent does not connect to archived events.
+fn mounted_event_id(event_id: EventId, db_mode: EventDbMode) -> Option<EventId> {
+    (db_mode != EventDbMode::Archived).then_some(event_id)
 }
 
 /// Close DB of an event already removed from open events and notify clients.
@@ -786,11 +820,18 @@ pub(crate) struct EventRecord {
     pub owner: String,
     pub config: QxEventConfig,
     pub db_mode: EventDbMode,
+    /// Set only in the `eventctl:eventRecord` result for a token holder, the owner or a super user.
+    /// Records loaded from the DB do not have it, see [`EventRecordWithToken`], so it is never
+    /// in the [`SIG_EVENT_RECORD_CHNG`] signal, which everybody can receive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[to_record(skip)]
+    #[record_change(skip)]
+    pub api_token: Option<String>,
 }
 
-/// The event record with its API token, which is not a part of [`EventRecord`]. The token is created
-/// with the event and cannot be changed, only the token holder, the owner or a super user can read it
-/// by `eventctl:apiToken`.
+/// The event record with its API token, which is kept apart from the [`EventRecord`], so it is not
+/// sent by accident. The token is created with the event and cannot be changed, only the token holder,
+/// the owner or a super user can read it by `eventctl:eventRecord`.
 #[derive(Debug, Clone)]
 pub(crate) struct EventRecordWithToken {
     pub record: EventRecord,
@@ -848,6 +889,7 @@ impl EventRecordWithToken {
             config: get_field("config")?.as_str()
                 .and_then(|config| serde_json::from_str(config).ok())
                 .unwrap_or_default(),
+            api_token: None,
         };
         let api_token = get_field("api_token")?.as_str().unwrap_or_default().to_string();
         Ok(Self { record, api_token })
