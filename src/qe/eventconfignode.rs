@@ -35,7 +35,7 @@ macro_rules! value_node_methods {
                 METH_GET, Flags::IsGetter, AccessLevel::Read, "", $type, &[(SIG_CHNG, Some($type))], "",
             ),
             MetaMethod::new_static(
-                METH_SET, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Read, $type, "", &[], "",
+                METH_SET, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Write, $type, "", &[], "",
             ),
         ]
     };

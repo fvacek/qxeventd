@@ -41,28 +41,28 @@ pub const USER_ID_GETTER: Flags = Flags::IsGetter.union(Flags::UserIDRequired);
 pub const USER_ID_LARGE_RESULT: Flags = Flags::LargeResultHint.union(Flags::UserIDRequired);
 
 pub const META_FILE_STAT: MetaMethod = MetaMethod::new_static(
-    METH_STAT, USER_ID_GETTER, AccessLevel::Read, "n", STAT_RESULT, &[], "",
+    METH_STAT, USER_ID_GETTER, AccessLevel::Write, "n", STAT_RESULT, &[], "",
 );
 pub const META_FILE_SIZE: MetaMethod = MetaMethod::new_static(
-    METH_SIZE, USER_ID_GETTER, AccessLevel::Read, "n", SIZE_RESULT, &[], "",
+    METH_SIZE, USER_ID_GETTER, AccessLevel::Write, "n", SIZE_RESULT, &[], "",
 );
 pub const META_FILE_CRC: MetaMethod = MetaMethod::new_static(
-    METH_CRC, Flags::UserIDRequired, AccessLevel::Read, RANGE_PARAM, CRC_RESULT, &[], "",
+    METH_CRC, Flags::UserIDRequired, AccessLevel::Write, RANGE_PARAM, CRC_RESULT, &[], "",
 );
 pub const META_FILE_SHA1: MetaMethod = MetaMethod::new_static(
-    METH_SHA1, Flags::UserIDRequired, AccessLevel::Read, RANGE_PARAM, SHA1_RESULT, &[], "",
+    METH_SHA1, Flags::UserIDRequired, AccessLevel::Write, RANGE_PARAM, SHA1_RESULT, &[], "",
 );
 pub const META_FILE_READ: MetaMethod = MetaMethod::new_static(
-    METH_READ, USER_ID_LARGE_RESULT, AccessLevel::Read, READ_PARAM, READ_RESULT, &[], "",
+    METH_READ, USER_ID_LARGE_RESULT, AccessLevel::Write, READ_PARAM, READ_RESULT, &[], "",
 );
 pub const META_FILE_WRITE: MetaMethod = MetaMethod::new_static(
-    METH_WRITE, Flags::UserIDRequired, AccessLevel::Read, WRITE_PARAM, "n", &[], "",
+    METH_WRITE, Flags::UserIDRequired, AccessLevel::Write, WRITE_PARAM, "n", &[], "",
 );
 pub const META_FILE_TRUNCATE: MetaMethod = MetaMethod::new_static(
-    METH_TRUNCATE, Flags::UserIDRequired, AccessLevel::Read, TRUNCATE_PARAM, "n", &[], "",
+    METH_TRUNCATE, Flags::UserIDRequired, AccessLevel::Write, TRUNCATE_PARAM, "n", &[], "",
 );
 pub const META_FILE_APPEND: MetaMethod = MetaMethod::new_static(
-    METH_APPEND, Flags::UserIDRequired, AccessLevel::Read, APPEND_PARAM, "n", &[], "",
+    METH_APPEND, Flags::UserIDRequired, AccessLevel::Write, APPEND_PARAM, "n", &[], "",
 );
 
 

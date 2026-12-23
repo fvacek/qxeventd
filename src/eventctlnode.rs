@@ -88,7 +88,8 @@ impl EventCtlNode {
     /// The access control rules: the minimal role required to call `method`.
     /// `None` means that nobody can call it, so a method forgotten here is not open to everybody.
     ///
-    /// All the methods need the Read access level only, except `createEvent`, which needs Write.
+    /// The methods for `Anyone` need the Read access level, the others need Write, which the broker
+    /// grants to all authorized users. `createEvent` needs Write too, there is no event to have a role in yet.
     fn required_role(&self, method: &str) -> Option<EventRole> {
         use EventRole::*;
         Some(match self {
@@ -214,7 +215,7 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
     META_METHOD_LS,
     MetaMethod::new_static(
         // the caller owns the created event, only a SuperUser can create one for somebody else
-        // there is no event to have a role in yet, so this is the only method guarded by the broker access level
+        // there is no event to have a role in yet, so it is guarded by the broker access level only
         METH_CREATE_EVENT, Flags::UserIDRequired, AccessLevel::Write, CreateEventParam::RPC_TYPE_STR, CreateEventResult::RPC_TYPE_STR, &[], "",
     ),
     MetaMethod::new_static(
@@ -230,10 +231,10 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
         &[(SIG_EVENT_RECORD_CHNG, Some(EventRecord::RPC_TYPE_STR))], "",
     ),
     MetaMethod::new_static(
-        METH_UPDATE_EVENT_RECORD, Flags::UserIDRequired, AccessLevel::Read, UpdateEventRecordParams::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+        METH_UPDATE_EVENT_RECORD, Flags::UserIDRequired, AccessLevel::Write, UpdateEventRecordParams::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
     ),
     MetaMethod::new_static(
-        METH_DELETE_EVENT, Flags::UserIDRequired, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+        METH_DELETE_EVENT, Flags::UserIDRequired, AccessLevel::Write, EventIdParam::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
     ),
     MetaMethod::new_static(
         METH_LIST_EVENTS, Flags::None, AccessLevel::Read, "n", ListEventsResult::RPC_TYPE_STR, &[], "",
@@ -242,7 +243,7 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
         // the API token in the request meta-data tells which event it is
         // opens the event, in Master DB mode the card is written to the event DB cards table and the cards ID is returned,
         // in Replica DB mode it is queued in the qxChangesFeed for QuickEvent and the feed record ID is returned
-        METH_PUSH_READ_CARD, Flags::UserIDRequired, AccessLevel::Read, ReadCard::RPC_TYPE_STR, "i", &[], "",
+        METH_PUSH_READ_CARD, Flags::UserIDRequired, AccessLevel::Write, ReadCard::RPC_TYPE_STR, "i", &[], "",
     ),
 ];
 
@@ -257,17 +258,17 @@ const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
     META_METHOD_DIR,
     META_METHOD_LS,
     MetaMethod::new_static(
-        METH_EVENT_UPDATE_LATE_ENTRY, Flags::UserIDRequired, AccessLevel::Read, LateEntryParams::RPC_TYPE_STR, "b|i", &[], "",
+        METH_EVENT_UPDATE_LATE_ENTRY, Flags::UserIDRequired, AccessLevel::Write, LateEntryParams::RPC_TYPE_STR, "b|i", &[], "",
     ),
     MetaMethod::new_static(
-        METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Read, RunChange::RPC_TYPE_STR, "b|i", &[], "",
+        METH_EVENT_UPDATE_RUN, Flags::UserIDRequired, AccessLevel::Write, RunChange::RPC_TYPE_STR, "b|i", &[], "",
     ),
     MetaMethod::new_static(
-        METH_EVENT_UPDATE_COMPETITOR, Flags::UserIDRequired, AccessLevel::Read, CompetitorChange::RPC_TYPE_STR, "b|i", &[], "",
+        METH_EVENT_UPDATE_COMPETITOR, Flags::UserIDRequired, AccessLevel::Write, CompetitorChange::RPC_TYPE_STR, "b|i", &[], "",
     ),
     MetaMethod::new_static(
         // like updateRun and updateCompetitor, but all the changes are done in a single transaction
-        METH_EVENT_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Read, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
+        METH_EVENT_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Write, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
     ),
     MetaMethod::new_static(
         // UserIDRequired, the result depends on the caller's role
@@ -278,7 +279,7 @@ const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
         METH_EVENT_STATUS, Flags::None, AccessLevel::Read, "", "{?}", &[], "",
     ),
     MetaMethod::new_static(
-        METH_EVENT_CLOSE, Flags::UserIDRequired, AccessLevel::Read, "",  "", &[], "",
+        METH_EVENT_CLOSE, Flags::UserIDRequired, AccessLevel::Write, "",  "", &[], "",
     ),
     MetaMethod::new_static(
         METH_EVENT_IS_OPEN, Flags::IsGetter, AccessLevel::Read, "", bool::RPC_TYPE_STR,
@@ -289,7 +290,7 @@ const EVENTCTL_NODE_METHODS: &[MetaMethod] = &[
         &[(SIG_EVENT_DB_MODE_CHNG, Some(EventDbMode::RPC_TYPE_STR))], "",
     ),
     MetaMethod::new_static(
-        METH_SET_EVENT_DB_MODE, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Read, EventDbMode::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
+        METH_SET_EVENT_DB_MODE, Flags::IsSetter.union(Flags::UserIDRequired), AccessLevel::Write, EventDbMode::RPC_TYPE_STR, bool::RPC_TYPE_STR, &[], "",
     ),
 ];
 
@@ -306,22 +307,22 @@ const EVENTCTL_SQL_NODE_METHODS: &[MetaMethod] = &[
         METH_SQL_QUERY, Flags::None, AccessLevel::Read, QUERY_PARAMS, QUERY_RESULT, &[], "",
     ),
     MetaMethod::new_static(
-        METH_SQL_EXEC, Flags::UserIDRequired, AccessLevel::Read, EXEC_PARAMS, EXEC_RESULT, &[], "",
+        METH_SQL_EXEC, Flags::UserIDRequired, AccessLevel::Write, EXEC_PARAMS, EXEC_RESULT, &[], "",
     ),
     MetaMethod::new_static(
-        METH_SQL_CREATE, Flags::UserIDRequired, AccessLevel::Read, CREATE_PARAMS, CREATE_RESULT, &[], "",
+        METH_SQL_CREATE, Flags::UserIDRequired, AccessLevel::Write, CREATE_PARAMS, CREATE_RESULT, &[], "",
     ),
     MetaMethod::new_static(
         METH_SQL_READ, Flags::None, AccessLevel::Read, READ_PARAMS, READ_RESULT, &[], "",
     ),
     MetaMethod::new_static(
-        METH_SQL_UPDATE, Flags::UserIDRequired, AccessLevel::Read, UPDATE_PARAMS, UPDATE_RESULT, &[], "",
+        METH_SQL_UPDATE, Flags::UserIDRequired, AccessLevel::Write, UPDATE_PARAMS, UPDATE_RESULT, &[], "",
     ),
     MetaMethod::new_static(
-        METH_SQL_DELETE, Flags::UserIDRequired, AccessLevel::Read, DELETE_PARAMS, DELETE_RESULT, &[], "",
+        METH_SQL_DELETE, Flags::UserIDRequired, AccessLevel::Write, DELETE_PARAMS, DELETE_RESULT, &[], "",
     ),
     MetaMethod::new_static(
-        METH_SQL_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Read, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
+        METH_SQL_TRANSACTION_BATCH, Flags::UserIDRequired, AccessLevel::Write, TRANSACTION_BATCH_PARAMS, TRANSACTION_BATCH_RESULT, &[], "",
     ),
 ];
 
@@ -330,7 +331,7 @@ const PUSH_EVENT_DB_FILE_NODE_METHODS: &[MetaMethod] = &[
     META_METHOD_DIR, META_METHOD_LS, META_FILE_STAT, META_FILE_SIZE, META_FILE_CRC, META_FILE_SHA1, META_FILE_READ, META_FILE_WRITE, META_FILE_TRUNCATE, META_FILE_APPEND,
     MetaMethod::new_static(
         // param is SHA-1 of the uncompressed database
-        METH_PUSH_DB_COMMIT, Flags::UserIDRequired, AccessLevel::Read, "b(20)", "n", &[], "",
+        METH_PUSH_DB_COMMIT, Flags::UserIDRequired, AccessLevel::Write, "b(20)", "n", &[], "",
     ),
 ];
 
@@ -346,21 +347,21 @@ const STAT_SNAPSHOT_GENERATION: i32 = 8;
 const PULL_EVENT_DB_FILE_NODE_METHODS: &[MetaMethod] = &[
     META_METHOD_DIR, META_METHOD_LS,
     MetaMethod::new_static(
-        filenode::METH_STAT, filenode::USER_ID_GETTER, AccessLevel::Read, "n", filenode::STAT_RESULT, &[],
+        filenode::METH_STAT, filenode::USER_ID_GETTER, AccessLevel::Write, "n", filenode::STAT_RESULT, &[],
         "Standard file stat with the snapshot age in msec (key 7) and generation (key 8)",
     ),
     META_FILE_SIZE, META_FILE_CRC, META_FILE_SHA1,
     MetaMethod::new_static(
-        filenode::METH_READ, filenode::USER_ID_LARGE_RESULT, AccessLevel::Read,
+        filenode::METH_READ, filenode::USER_ID_LARGE_RESULT, AccessLevel::Write,
         "[i(0,):offset,i(0,):size,i:generation]", filenode::READ_RESULT, &[],
         "Fails if the snapshot is not of the given generation, see the snapshot method",
     ),
     MetaMethod::new_static(
-        METH_PULL_DB_SNAPSHOT, Flags::UserIDRequired, AccessLevel::Read, "n", "i", &[],
+        METH_PULL_DB_SNAPSHOT, Flags::UserIDRequired, AccessLevel::Write, "n", "i", &[],
         "Creates DB snapshot, or postpones expiration of the existing one. Returns its generation. The snapshot expires when it is not used for 30 sec.",
     ),
     MetaMethod::new_static(
-        METH_PULL_DB_SNAPSHOT_NOW, Flags::UserIDRequired, AccessLevel::Read, "n", "i", &[],
+        METH_PULL_DB_SNAPSHOT_NOW, Flags::UserIDRequired, AccessLevel::Write, "n", "i", &[],
         "Creates new DB snapshot even if the existing one is being used. Returns its generation.",
     ),
 ];
@@ -1325,7 +1326,7 @@ mod tests {
                 let role = node.required_role(&mm.name).unwrap_or_else(|| panic!("{path}:{} has no role", mm.name));
                 // the broker sends the user ID only for such a method
                 assert!(role == EventRole::Anyone || mm.flags.contains(Flags::UserIDRequired), "{path}:{} is not UserIDRequired", mm.name);
-                let access = if mm.name == METH_CREATE_EVENT { AccessLevel::Write } else { AccessLevel::Read };
+                let access = if role == EventRole::Anyone && mm.name != METH_CREATE_EVENT { AccessLevel::Read } else { AccessLevel::Write };
                 assert_eq!(mm.access, access, "{path}:{}", mm.name);
             }
             assert_eq!(node.required_role("unknown"), None, "{path}");

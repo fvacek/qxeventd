@@ -97,7 +97,7 @@ fn create_event_and_read_api_token_by_owner_only() {
         assert_eq!(event_id, 1);
         assert_eq!(api_token.len(), 10);
 
-        // owner needs Read access only
+        // Read access is enough
         assert_eq!(read_api_token(&mut client, event_id, "fanda").await.as_ref(), Some(&api_token));
 
         // super user can read it too
@@ -120,7 +120,7 @@ fn create_event_and_read_api_token_by_owner_only() {
 }
 
 async fn update_event_record(client: &mut TestClient, event_id: i64, change: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{change}}}"#), user, AccessLevel::Read)).await
+    client.call(request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{change}}}"#), user, AccessLevel::Write)).await
 }
 
 async fn event_record(client: &mut TestClient, event_id: i64, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
@@ -163,9 +163,9 @@ fn only_owner_can_edit_event() {
             assert_permission_denied(update_event_record(&mut client, event_id, change, "olga").await);
             assert_permission_denied(update_event_record(&mut client, event_id, change, "eve").await);
         }
-        let rq = request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{{"name":"Spring Cup"}}}}"#), "eve", AccessLevel::Read);
+        let rq = request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{{"name":"Spring Cup"}}}}"#), "eve", AccessLevel::Write);
         assert_permission_denied(client.call(with_api_token(rq, &api_token)).await);
-        let set_db_mode = |user: &str| request(&format!("eventctl/{event_id}"), "setEventDbMode", r#""ReadOnly""#, user, AccessLevel::Read);
+        let set_db_mode = |user: &str| request(&format!("eventctl/{event_id}"), "setEventDbMode", r#""ReadOnly""#, user, AccessLevel::Write);
         assert_permission_denied(client.call(set_db_mode("olga")).await);
         // neither is one with invalid api token, the method is not even resolved then
         client.call(with_api_token(set_db_mode("eve"), "invalid")).await.expect_err("invalid api token cannot set DB mode");
@@ -199,12 +199,12 @@ fn only_owner_can_delete_event() {
         let delete = |user: &str, access: AccessLevel| request("eventctl", "deleteEvent", &format!(r#"{{"event_id":{event_id}}}"#), user, access);
 
         // the API token is not enough, neither is the Config access level
-        assert_permission_denied(client.call(with_api_token(delete("eve", AccessLevel::Read), &api_token)).await);
+        assert_permission_denied(client.call(with_api_token(delete("eve", AccessLevel::Write), &api_token)).await);
         assert_permission_denied(client.call(delete("eve", AccessLevel::Config)).await);
-        assert_permission_denied(client.call(delete("olga", AccessLevel::Read)).await);
-        assert_permission_denied(client.call(delete("eve", AccessLevel::Read)).await);
+        assert_permission_denied(client.call(delete("olga", AccessLevel::Write)).await);
+        assert_permission_denied(client.call(delete("eve", AccessLevel::Write)).await);
         for param in ["", "1", r#""foo""#, "[1]", "{}", r#"{"event_id":"foo"}"#] {
-            assert_error_contains(client.call(request("eventctl", "deleteEvent", param, "fanda", AccessLevel::Read)).await, "event_id");
+            assert_error_contains(client.call(request("eventctl", "deleteEvent", param, "fanda", AccessLevel::Write)).await, "event_id");
         }
         // admin can
         let res = client.call(delete("admin", AccessLevel::Service)).await.expect("admin deletes event");
@@ -262,12 +262,12 @@ fn open_and_close_event_emit_is_open_chng() {
         client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
         assert!(take_is_open_chng_signals(&mut client, event_id).is_empty());
 
-        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Write)).await.unwrap();
         assert_eq!(take_is_open_chng_signals(&mut client, event_id), vec!["false".to_string()]);
         assert!(!is_open(&mut client, event_id).await);
 
         // closing a closed event does not emit the signal
-        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Write)).await.unwrap();
         assert!(take_is_open_chng_signals(&mut client, event_id).is_empty());
     });
 }
@@ -297,7 +297,7 @@ fn only_owner_or_api_token_holder_can_close_event() {
         let (event_id, api_token) = create_event_with_own_db(&mut client, "fanda").await;
         update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.unwrap();
         let open = request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
-        let close = |user: &str| request(&format!("eventctl/{event_id}"), "close", "", user, AccessLevel::Read);
+        let close = |user: &str| request(&format!("eventctl/{event_id}"), "close", "", user, AccessLevel::Write);
 
         client.call(open.clone()).await.unwrap();
         assert_permission_denied(client.call(close("eve")).await);
@@ -317,7 +317,7 @@ fn delete_event() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (event_id, _api_token) = create_event(&mut client, "fanda").await;
-        let res = client.call(request("eventctl", "deleteEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        let res = client.call(request("eventctl", "deleteEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Write)).await.unwrap();
         assert_eq!(res, RpcValue::from(true));
         let res = client.call(request("eventctl", "listEvents", "", "fanda", AccessLevel::Read)).await.unwrap();
         assert_eq!(res.to_cpon(), "[]");
@@ -349,7 +349,7 @@ fn push_db_request(event_id: i64, method: &str, param: RpcValue, user: &str, acc
 }
 
 async fn push_db_call(client: &mut TestClient, event_id: i64, method: &str, param: RpcValue) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(push_db_request(event_id, method, param, "fanda", AccessLevel::Read)).await
+    client.call(push_db_request(event_id, method, param, "fanda", AccessLevel::Write)).await
 }
 
 async fn push_db_stat(client: &mut TestClient, event_id: i64) -> FileStat {
@@ -689,7 +689,7 @@ fn push_db_access_rights() {
         update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.unwrap();
         let data = || RpcValue::from(&b"data"[..]);
 
-        // neither stranger nor organizer member with Read access is allowed
+        // neither stranger nor organizer member is allowed
         for (method, param) in [
             ("stat", RpcValue::null()),
             ("size", RpcValue::null()),
@@ -701,17 +701,17 @@ fn push_db_access_rights() {
             ("append", data()),
             ("commit", sha1_of(b"eve")),
         ] {
-            assert_permission_denied(client.call(push_db_request(event_id, method, param.clone(), "eve", AccessLevel::Read)).await);
-            assert_permission_denied(client.call(push_db_request(event_id, method, param, "olga", AccessLevel::Read)).await);
+            assert_permission_denied(client.call(push_db_request(event_id, method, param.clone(), "eve", AccessLevel::Write)).await);
+            assert_permission_denied(client.call(push_db_request(event_id, method, param, "olga", AccessLevel::Write)).await);
         }
 
         // neither is one with invalid api token, the method is not even resolved then
-        client.call(with_api_token(push_db_request(event_id, "append", data(), "eve", AccessLevel::Read), "invalid")).await
+        client.call(with_api_token(push_db_request(event_id, "append", data(), "eve", AccessLevel::Write), "invalid")).await
             .expect_err("invalid api token cannot upload");
         assert_eq!(push_db_call(&mut client, event_id, "size", RpcValue::null()).await.unwrap().as_int(), 0);
 
         // stranger with valid api token is
-        client.call(with_api_token(push_db_request(event_id, "append", data(), "eve", AccessLevel::Read), &api_token)).await
+        client.call(with_api_token(push_db_request(event_id, "append", data(), "eve", AccessLevel::Write), &api_token)).await
             .expect("api token holder can upload");
         // super user is
         client.call(push_db_request(event_id, "append", data(), "admin", AccessLevel::Service)).await
@@ -725,7 +725,7 @@ fn pull_db_request(event_id: i64, method: &str, param: &str, user: &str, access:
 }
 
 async fn pull_db_call(client: &mut TestClient, event_id: i64, method: &str, param: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(pull_db_request(event_id, method, param, "fanda", AccessLevel::Read)).await
+    client.call(pull_db_request(event_id, method, param, "fanda", AccessLevel::Write)).await
 }
 
 /// Create a new snapshot and download it
@@ -864,9 +864,9 @@ fn pull_db_snapshot_generations() {
         // organizer members and other users cannot replace a snapshot being downloaded
         update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.unwrap();
         for user in ["olga", "eve@example.com", "eve"] {
-            assert_permission_denied(client.call(pull_db_request(event_id, "snapshotNow", "", user, AccessLevel::Read)).await);
+            assert_permission_denied(client.call(pull_db_request(event_id, "snapshotNow", "", user, AccessLevel::Write)).await);
         }
-        client.call(with_api_token(pull_db_request(event_id, "snapshotNow", "", "eve", AccessLevel::Read), &api_token)).await
+        client.call(with_api_token(pull_db_request(event_id, "snapshotNow", "", "eve", AccessLevel::Write), &api_token)).await
             .expect("api token holder can create snapshot");
         client.call(pull_db_request(event_id, "snapshotNow", "", "admin", AccessLevel::Service)).await
             .expect("super user can create snapshot");
@@ -1038,23 +1038,23 @@ fn pull_db_access_rights() {
         update_event_record(&mut client, event_id, &format!(r#"{{"config":{members}}}"#), "fanda").await.unwrap();
 
         for (method, param) in [("stat", ""), ("size", ""), ("crc", ""), ("sha1", ""), ("read", read_param), ("snapshot", "")] {
-            // anonymous user with Read access is not allowed, neither is a banned one
-            assert_permission_denied(client.call(pull_db_request(event_id, method, param, "eve", AccessLevel::Read)).await);
-            client.call(pull_db_request(event_id, method, param, "banned@example.com", AccessLevel::Read)).await
+            // anonymous user is not allowed, neither is a banned one
+            assert_permission_denied(client.call(pull_db_request(event_id, method, param, "eve", AccessLevel::Write)).await);
+            client.call(pull_db_request(event_id, method, param, "banned@example.com", AccessLevel::Write)).await
                 .expect_err("banned user cannot download");
             // organizer member and any logged-in user are
             for user in ["olga", "eve@example.com"] {
-                client.call(pull_db_request(event_id, method, param, user, AccessLevel::Read)).await
+                client.call(pull_db_request(event_id, method, param, user, AccessLevel::Write)).await
                     .unwrap_or_else(|err| panic!("{user} can call {method}: {err}"));
             }
         }
 
         // neither is one with invalid api token, the method is not even resolved then
-        client.call(with_api_token(pull_db_request(event_id, "read", read_param, "eve", AccessLevel::Read), "invalid")).await
+        client.call(with_api_token(pull_db_request(event_id, "read", read_param, "eve", AccessLevel::Write), "invalid")).await
             .expect_err("invalid api token cannot download");
 
         // stranger with valid api token is
-        client.call(with_api_token(pull_db_request(event_id, "read", read_param, "eve", AccessLevel::Read), &api_token)).await
+        client.call(with_api_token(pull_db_request(event_id, "read", read_param, "eve", AccessLevel::Write), &api_token)).await
             .expect("api token holder can download");
         // super user is
         client.call(pull_db_request(event_id, "read", read_param, "admin", AccessLevel::Service)).await
@@ -1068,7 +1068,7 @@ fn pull_closed_event_db_contains_data_written_while_opened() {
         let mut client = TestClient::new().await;
         let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
         client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
-        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Write)).await.unwrap();
 
         let data = pull_event_db(&mut client, event_id).await;
         let (stage_count, _) = with_event_db_image(&data, |conn| read_config(conn, "event.stageCount"));
@@ -1106,7 +1106,7 @@ fn sql_api_record_lifecycle() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let (path, _api_token) = open_event_for_sql(&mut client, "fanda").await;
-        let mut call = async |method: &str, param: String| client.call(request(&path, method, &param, "fanda", AccessLevel::Read)).await;
+        let mut call = async |method: &str, param: String| client.call(request(&path, method, &param, "fanda", AccessLevel::Write)).await;
 
         let id = call("create", r#"{"table":"qxchanges","record":{"status":"Pending"}}"#.into()).await.unwrap().as_int();
         let res = call("read", format!(r#"{{"table":"qxchanges","id":{id}}}"#)).await.unwrap();
@@ -1136,7 +1136,7 @@ fn sql_api_transaction_batch() {
         let path = format!("eventctl/{event_id}/sql");
         let create = |status: &str| format!(r#"{{"Create":{{"table":"qxchanges","record":{{"status":"{status}"}}}}}}"#);
         let update = |id: i64, status: &str| format!(r#"{{"Update":{{"table":"qxchanges","id":{id},"record":{{"status":"{status}"}}}}}}"#);
-        let batch = |commands: &[String]| request(&path, "transactionBatch", &format!(r#"{{"commands":[{}],"issuer":"me"}}"#, commands.join(",")), "fanda", AccessLevel::Read);
+        let batch = |commands: &[String]| request(&path, "transactionBatch", &format!(r#"{{"commands":[{}],"issuer":"me"}}"#, commands.join(",")), "fanda", AccessLevel::Write);
         let statuses = async |client: &mut TestClient| client.call(request(&path, "query", r#"["SELECT status FROM qxchanges ORDER BY id",{}]"#, "fanda", AccessLevel::Read)).await
             .unwrap().get("rows").unwrap().to_cpon();
 
@@ -1156,7 +1156,7 @@ fn sql_api_transaction_batch() {
         assert_eq!(statuses(&mut client).await, r#"[["B"],["A"]]"#);
         assert!(take_recchng_signals(&mut client, event_id).is_empty());
 
-        let stranger = request(&path, "transactionBatch", r#"{"commands":[]}"#, "eve", AccessLevel::Read);
+        let stranger = request(&path, "transactionBatch", r#"{"commands":[]}"#, "eve", AccessLevel::Write);
         assert_permission_denied(client.call(stranger).await);
     });
 }
@@ -1202,7 +1202,7 @@ fn sql_query_is_read_only() {
         }
         // the owner's exec can modify the event data, but not reach other files
         for statement in [format!("ATTACH DATABASE '{attached}' AS x"), format!("VACUUM INTO '{vacuumed}'")] {
-            let res = client.call(request(&path, "exec", &sql(&statement), "fanda", AccessLevel::Read)).await;
+            let res = client.call(request(&path, "exec", &sql(&statement), "fanda", AccessLevel::Write)).await;
             assert!(res.is_err(), "{statement}: {res:?}");
         }
 
@@ -1238,17 +1238,17 @@ fn sql_api_access_rights() {
         let create = r#"{"table":"qxchanges","record":{"status":"Pending"}}"#;
         let exec = r#"["DELETE FROM qxchanges",{}]"#;
 
-        // stranger with Read access can read, but not write
+        // stranger can read, but not write, regardless of the access level
         client.call(request(&path, "query", r#"["SELECT 1",{}]"#, "eve", AccessLevel::Read)).await.expect("reader can query");
-        assert_permission_denied(client.call(request(&path, "exec", exec, "eve", AccessLevel::Read)).await);
-        assert_permission_denied(client.call(request(&path, "create", create, "eve", AccessLevel::Read)).await);
+        assert_permission_denied(client.call(request(&path, "exec", exec, "eve", AccessLevel::Write)).await);
+        assert_permission_denied(client.call(request(&path, "create", create, "eve", AccessLevel::Write)).await);
 
         // invalid api token is rejected even if the user has Write access
         client.call(with_api_token(request(&path, "create", create, "writer", AccessLevel::Write), "invalid")).await
             .expect_err("invalid api token cannot create");
 
         // valid api token can write
-        client.call(with_api_token(request(&path, "create", create, "eve", AccessLevel::Read), &api_token)).await
+        client.call(with_api_token(request(&path, "create", create, "eve", AccessLevel::Write), &api_token)).await
             .expect("api token holder can create");
         // the access level gives no right to the event, except the super user
         for access in [AccessLevel::Write, AccessLevel::Command, AccessLevel::Config] {
@@ -1329,7 +1329,7 @@ fn take_db_mode_chng_signals(client: &mut TestClient, event_id: i64) -> Vec<Stri
 }
 
 async fn set_db_mode(client: &mut TestClient, event_id: i64, db_mode: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(request(&format!("eventctl/{event_id}"), "setEventDbMode", &format!(r#""{db_mode}""#), user, AccessLevel::Read)).await
+    client.call(request(&format!("eventctl/{event_id}"), "setEventDbMode", &format!(r#""{db_mode}""#), user, AccessLevel::Write)).await
 }
 
 async fn db_mode(client: &mut TestClient, event_id: i64) -> String {
@@ -1367,7 +1367,7 @@ fn event_is_mounted_from_creation_to_deletion() {
             take_mount_requests(&mut client),
             vec![format!(r#"["{api_token}",{{"mountPoint":"test/qx/remotedb/{event_id}"}}]"#)],
         );
-        client.call(request("eventctl", "deleteEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request("eventctl", "deleteEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Write)).await.unwrap();
         assert_eq!(take_mount_requests(&mut client), vec![format!(r#"["{api_token}",null]"#)]);
     });
 }
@@ -1512,7 +1512,7 @@ fn set_event_db_mode_access_rights_and_params() {
         let (event_id, _api_token) = create_event(&mut client, "fanda").await;
         take_mount_requests(&mut client);
 
-        // stranger with Read access is denied, the broker is not touched
+        // stranger is denied, the broker is not touched
         assert_permission_denied(set_db_mode(&mut client, event_id, "Replica", "eve").await);
         assert!(take_mount_requests(&mut client).is_empty());
 
@@ -1573,7 +1573,7 @@ fn event_config_node_get_set() {
         assert!(ls(&mut client, &format!("{config}/foo")).await.is_err());
 
         let get = async |client: &mut TestClient, path: &str| client.call(request(&format!("{config}/{path}"), "get", "", "eve", AccessLevel::Read)).await.unwrap();
-        let set = async |client: &mut TestClient, path: &str, value: &str| client.call(request(&format!("{config}/{path}"), "set", value, "fanda", AccessLevel::Read)).await;
+        let set = async |client: &mut TestClient, path: &str, value: &str| client.call(request(&format!("{config}/{path}"), "set", value, "fanda", AccessLevel::Write)).await;
 
         let name = format!("{config}/name");
         let res = client.call(request(&name, "dir", "", "fanda", AccessLevel::Browse)).await.unwrap().to_cpon();
@@ -1586,10 +1586,10 @@ fn event_config_node_get_set() {
         assert!(err.message.contains("Master DB mode"), "{err}");
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
 
-        // neither stranger nor organizer member with Read access can set, owner and API token holder can
-        assert_permission_denied(client.call(request(&name, "set", r#""hacked""#, "eve", AccessLevel::Read)).await);
-        assert_permission_denied(client.call(request(&name, "set", r#""hacked""#, "olga", AccessLevel::Read)).await);
-        client.call(with_api_token(request(&name, "set", r#""By QE""#, "eve", AccessLevel::Read), &api_token)).await
+        // neither stranger nor organizer member can set, owner and API token holder can
+        assert_permission_denied(client.call(request(&name, "set", r#""hacked""#, "eve", AccessLevel::Write)).await);
+        assert_permission_denied(client.call(request(&name, "set", r#""hacked""#, "olga", AccessLevel::Write)).await);
+        client.call(with_api_token(request(&name, "set", r#""By QE""#, "eve", AccessLevel::Write), &api_token)).await
             .expect("API token holder sets config");
         assert_eq!(get(&mut client, "name").await, RpcValue::from("By QE"));
         client.signals.clear();
@@ -1721,13 +1721,13 @@ async fn open_event_for_late_entries(client: &mut TestClient) -> i64 {
     set_db_mode(client, event_id, "Master", "fanda").await.unwrap();
     for (key, value) in [("event.stageCount", "3"), ("event.currentStageId", "2")] {
         let sql = format!(r#"["INSERT OR REPLACE INTO config (id, cvalue) VALUES ('{key}', '{value}')",{{}}]"#);
-        client.call(request(&path, "exec", &sql, "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request(&path, "exec", &sql, "fanda", AccessLevel::Write)).await.unwrap();
     }
     event_id
 }
 
 async fn update_late_entry(client: &mut TestClient, event_id: i64, param: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(request(&format!("eventctl/{event_id}"), "updateLateEntry", param, user, AccessLevel::Read)).await
+    client.call(request(&format!("eventctl/{event_id}"), "updateLateEntry", param, user, AccessLevel::Write)).await
 }
 
 fn new_entry(stage: i64, class_id: i64) -> String {
@@ -1785,8 +1785,8 @@ fn late_entry_changed_only_by_author_or_organizer_while_pending() {
         // a resolved one cannot be changed by anybody
         let path = format!("eventctl/{event_id}/sql");
         // a logged-in competitor has no organizer rights
-        assert_permission_denied(client.call(request(&path, "exec", &format!(r#"["UPDATE qxchanges SET status = 'Accepted' WHERE id = {id}",{{}}]"#), "eve@example.com", AccessLevel::Read)).await);
-        client.call(request(&path, "exec", &format!(r#"["UPDATE qxchanges SET status = 'Accepted' WHERE id = {id}",{{}}]"#), "fanda", AccessLevel::Read)).await.unwrap();
+        assert_permission_denied(client.call(request(&path, "exec", &format!(r#"["UPDATE qxchanges SET status = 'Accepted' WHERE id = {id}",{{}}]"#), "eve@example.com", AccessLevel::Write)).await);
+        client.call(request(&path, "exec", &format!(r#"["UPDATE qxchanges SET status = 'Accepted' WHERE id = {id}",{{}}]"#), "fanda", AccessLevel::Write)).await.unwrap();
         for user in ["eve@example.com", "olga"] {
             assert_error_contains(update_late_entry(&mut client, event_id, &change_entry(2, id, 5), user).await, "pending");
             assert_error_contains(update_late_entry(&mut client, event_id, &drop_entry(2, id), user).await, "pending");
@@ -1841,7 +1841,7 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
 
         // QuickEvent reads the feed
         let call = async |client: &mut TestClient, method: &str, param: &str| {
-            client.call(with_api_token(qxchanges_feed_request(event_id, method, param, "qe", AccessLevel::Read), &api_token)).await.unwrap()
+            client.call(with_api_token(qxchanges_feed_request(event_id, method, param, "qe", AccessLevel::Write), &api_token)).await.unwrap()
         };
         assert_eq!(call(&mut client, "lastId", "").await, RpcValue::from(3));
         let records = call(&mut client, "read", "[0,10]").await;
@@ -1891,22 +1891,22 @@ fn late_entries_feed_access_rights() {
         for (method, param) in [("lastId", ""), ("read", "[0,10]"), ("trim", "0")] {
             // neither a competitor nor an organizer member can access the feed
             for user in ["eve@example.com", "olga", "qxanonymous"] {
-                assert_permission_denied(client.call(qxchanges_feed_request(event_id, method, param, user, AccessLevel::Read)).await);
+                assert_permission_denied(client.call(qxchanges_feed_request(event_id, method, param, user, AccessLevel::Write)).await);
             }
-            client.call(qxchanges_feed_request(event_id, method, param, "fanda", AccessLevel::Read)).await.expect("owner");
+            client.call(qxchanges_feed_request(event_id, method, param, "fanda", AccessLevel::Write)).await.expect("owner");
             client.call(qxchanges_feed_request(event_id, method, param, "admin", AccessLevel::Service)).await.expect("admin");
         }
-        assert!(client.call(qxchanges_feed_request(event_id, "read", "[-1,10]", "fanda", AccessLevel::Read)).await.is_err());
-        assert!(client.call(qxchanges_feed_request(event_id, "write", "", "fanda", AccessLevel::Read)).await.is_err());
+        assert!(client.call(qxchanges_feed_request(event_id, "read", "[-1,10]", "fanda", AccessLevel::Write)).await.is_err());
+        assert!(client.call(qxchanges_feed_request(event_id, "write", "", "fanda", AccessLevel::Write)).await.is_err());
 
         // changes left in the feed are applied by qxeventd in Master DB mode, QuickEvent must not trim them
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
-        assert_error_contains(client.call(qxchanges_feed_request(event_id, "trim", "0", "fanda", AccessLevel::Read)).await, "Master DB mode");
-        client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.expect("read in Master DB mode");
+        assert_error_contains(client.call(qxchanges_feed_request(event_id, "trim", "0", "fanda", AccessLevel::Write)).await, "Master DB mode");
+        client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.expect("read in Master DB mode");
 
         // the feed is a part of the opened event API
-        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
-        assert_error_contains(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await, "not open");
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Write)).await.unwrap();
+        assert_error_contains(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Write)).await, "not open");
     });
 }
 
@@ -1924,7 +1924,7 @@ fn changes_queued_in_replica_mode_are_applied_in_master_mode() {
         // the current stage 2 has not started yet
         for (stage, start) in [(1, "2020-01-01T10:00:00+01:00"), (2, "2099-01-01T10:00:00+01:00"), (3, "2099-01-02T10:00:00+01:00")] {
             let sql = format!(r#"["INSERT OR REPLACE INTO config (id, cvalue) VALUES ('stage.{stage}.startDateTime', '{start}')",{{}}]"#);
-            client.call(request(&format!("eventctl/{event_id}/sql"), "exec", &sql, "fanda", AccessLevel::Read)).await.unwrap();
+            client.call(request(&format!("eventctl/{event_id}/sql"), "exec", &sql, "fanda", AccessLevel::Write)).await.unwrap();
         }
         let existing_id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap().as_int();
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
@@ -1952,9 +1952,9 @@ fn changes_queued_in_replica_mode_are_applied_in_master_mode() {
         assert_eq!(cards.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), ["[8001234,1]"]);
 
         // all the changes are consumed
-        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.unwrap();
         assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
-        assert_eq!(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await.unwrap(), RpcValue::from(5));
+        assert_eq!(client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Write)).await.unwrap(), RpcValue::from(5));
 
         // switching the mode again does not apply anything twice
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
@@ -1980,7 +1980,7 @@ fn queued_change_failing_to_apply_does_not_block_replay() {
         // the replay stops on the failing change, it is trimmed and lost, the following one is kept
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before + 1);
-        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.unwrap();
         assert_eq!(feed.as_list().len(), 1, "{}", feed.to_cpon());
 
         // the next replay applies the rest
@@ -1988,7 +1988,7 @@ fn queued_change_failing_to_apply_does_not_block_replay() {
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         let rows = query_rows(&mut client, event_id, "SELECT foreign_table, foreign_id FROM qxchanges WHERE data_type = 'LateEntry' ORDER BY id").await;
         assert_eq!(rows.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), [r#"["runs",9]"#, r#"["classes",6]"#]);
-        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.unwrap();
         assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
     });
 }
@@ -2001,22 +2001,22 @@ fn late_entries_queued_in_replica_mode_are_applied_when_closed_event_is_opened()
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         let qxchanges_before = qxchanges_count(&mut client, event_id).await;
         update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
-        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Write)).await.unwrap();
 
         set_db_mode(&mut client, event_id, "Master", "fanda").await.unwrap();
         client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
         assert_eq!(qxchanges_count(&mut client, event_id).await, qxchanges_before + 1);
-        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.unwrap();
+        let feed = client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.unwrap();
         assert!(feed.as_list().is_empty(), "{}", feed.to_cpon());
     });
 }
 
 async fn update_run(client: &mut TestClient, event_id: i64, param: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(request(&format!("eventctl/{event_id}"), "updateRun", param, user, AccessLevel::Read)).await
+    client.call(request(&format!("eventctl/{event_id}"), "updateRun", param, user, AccessLevel::Write)).await
 }
 
 async fn update_competitor(client: &mut TestClient, event_id: i64, param: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(request(&format!("eventctl/{event_id}"), "updateCompetitor", param, user, AccessLevel::Read)).await
+    client.call(request(&format!("eventctl/{event_id}"), "updateCompetitor", param, user, AccessLevel::Write)).await
 }
 
 /// Like [`open_event_for_late_entries`], with run 10 of competitor 1 and run 11 without a competitor.
@@ -2026,7 +2026,7 @@ async fn open_event_with_runs(client: &mut TestClient) -> i64 {
         "INSERT INTO competitors (id, firstName, lastName, registration) VALUES (1, 'Jan', 'Novak', 'ABC1234')",
         "INSERT INTO runs (id, competitorId, stageId, siId, startTimeMs) VALUES (10, 1, 2, 777, 60000), (11, NULL, 2, 888, 0)",
     ] {
-        client.call(request(&format!("eventctl/{event_id}/sql"), "exec", &format!(r#"["{sql}",{{}}]"#), "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request(&format!("eventctl/{event_id}/sql"), "exec", &format!(r#"["{sql}",{{}}]"#), "fanda", AccessLevel::Write)).await.unwrap();
     }
     client.signals.clear();
     event_id
@@ -2200,7 +2200,7 @@ const SWAP_STARTS: &str = concat!(
 );
 
 async fn transaction_batch(client: &mut TestClient, event_id: i64, param: &str, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(request(&format!("eventctl/{event_id}"), "transactionBatch", param, user, AccessLevel::Read)).await
+    client.call(request(&format!("eventctl/{event_id}"), "transactionBatch", param, user, AccessLevel::Write)).await
 }
 
 #[test]
@@ -2285,7 +2285,7 @@ fn read_card_cpon(card_number: i64) -> String {
 }
 
 fn push_read_card_request(api_token: &str, card: &str, user: &str) -> RpcMessage {
-    with_api_token(request("eventctl", "pushReadCard", card, user, AccessLevel::Read), api_token)
+    with_api_token(request("eventctl", "pushReadCard", card, user, AccessLevel::Write), api_token)
 }
 
 #[test]
@@ -2299,7 +2299,7 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
         assert!(res.to_cpon().contains(r#""pushReadCard""#), "{}", res.to_cpon());
 
         // the event is opened by the push
-        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Read)).await.unwrap();
+        client.call(request(&format!("eventctl/{event_id}"), "close", "", "fanda", AccessLevel::Write)).await.unwrap();
         client.signals.clear();
         let res = client.call(push_read_card_request(&api_token, &read_card_cpon(8001234), "reader")).await.expect("push read card");
         assert_eq!(res, RpcValue::from(1));
@@ -2322,7 +2322,7 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
 
         // QuickEvent reads the feed
         let call = async |client: &mut TestClient, method: &str, param: &str| {
-            client.call(with_api_token(qxchanges_feed_request(event_id, method, param, "qe", AccessLevel::Read), &api_token)).await
+            client.call(with_api_token(qxchanges_feed_request(event_id, method, param, "qe", AccessLevel::Write), &api_token)).await
         };
         assert_eq!(call(&mut client, "lastId", "").await.unwrap(), RpcValue::from(2));
         assert_eq!(call(&mut client, "count", "").await.unwrap(), RpcValue::from(2));
@@ -2342,9 +2342,9 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
 
         // only the owner or the API token holder can read the feed
         for user in ["eve@example.com", "reader"] {
-            assert_permission_denied(client.call(qxchanges_feed_request(event_id, "read", "[0,10]", user, AccessLevel::Read)).await);
+            assert_permission_denied(client.call(qxchanges_feed_request(event_id, "read", "[0,10]", user, AccessLevel::Write)).await);
         }
-        client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Read)).await.expect("owner");
+        client.call(qxchanges_feed_request(event_id, "read", "[0,10]", "fanda", AccessLevel::Write)).await.expect("owner");
         assert_eq!(query_rows(&mut client, event_id, "SELECT count(*) FROM cards").await[0].as_list()[0], RpcValue::from(0));
     });
 }
@@ -2368,7 +2368,7 @@ fn push_read_card_in_master_mode_is_written_to_event_db() {
         assert!(!client.signals.iter().any(|sig| sig.method() == Some("lastIdChng")), "{:?}", client.signals);
 
         // nothing is queued
-        let feed = client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Read)).await.unwrap();
+        let feed = client.call(qxchanges_feed_request(event_id, "lastId", "", "fanda", AccessLevel::Write)).await.unwrap();
         assert_eq!(feed, RpcValue::from(0));
 
         // cards cannot be pushed to a read only event DB
@@ -2399,13 +2399,13 @@ fn list_methods_returns_minimal_roles() {
         let token = |rq: RpcMessage| with_api_token(rq, &api_token);
         for (rq, role, callable_count) in [
             (list("eve", AccessLevel::Config), Some("Anyone"), 1),
-            (list("eve@example.com", AccessLevel::Read), Some("LoggedIn"), 2),
-            (list("olga", AccessLevel::Read), Some("Organizer"), 3),
-            (token(list("olga", AccessLevel::Read)), Some("TokenHolder"), 4),
-            (token(list("fanda", AccessLevel::Read)), Some("Owner"), 5),
+            (list("eve@example.com", AccessLevel::Write), Some("LoggedIn"), 2),
+            (list("olga", AccessLevel::Write), Some("Organizer"), 3),
+            (token(list("olga", AccessLevel::Write)), Some("TokenHolder"), 4),
+            (token(list("fanda", AccessLevel::Write)), Some("Owner"), 5),
             // no role, only the public methods are callable
-            (token(list("bob@example.com", AccessLevel::Read)), None, 1),
-            (with_api_token(list("fanda", AccessLevel::Read), "invalid"), None, 1),
+            (token(list("bob@example.com", AccessLevel::Write)), None, 1),
+            (with_api_token(list("fanda", AccessLevel::Write), "invalid"), None, 1),
             // the super user is one regardless of the members and the token
             (with_api_token(list("bob@example.com", AccessLevel::Service), "invalid"), Some("SuperUser"), 5),
         ] {
@@ -2424,12 +2424,21 @@ fn list_methods_returns_minimal_roles() {
             }
         }
 
-        // createEvent needs the Write access level
+        // createEvent and the methods which are not for Anyone need the Write access level
         for (access, callable) in [(AccessLevel::Read, false), (AccessLevel::Write, true)] {
             let res = client.call(list("eve", access)).await.unwrap();
             let item = res.as_map()["methods"].as_list().iter().map(RpcValue::as_map).find(|item| item["method"].as_str() == "createEvent").unwrap().clone();
             assert_eq!(item["callable"].as_bool(), callable);
         }
+        let res = client.call(list("fanda", AccessLevel::Read)).await.unwrap();
+        for item in res.as_map()["methods"].as_list().iter().map(RpcValue::as_map) {
+            let callable = item["min_role"].as_str() == "Anyone" && item["method"].as_str() != "createEvent";
+            assert_eq!(item["callable"].as_bool(), callable, "{}:{}", item["path"], item["method"]);
+        }
+        // not even the owner can call them with Read
+        let update = |access| request("eventctl", "updateEventRecord", &format!(r#"{{"event_id":{event_id},"change":{{"name":"Cup"}}}}"#), "fanda", access);
+        assert_permission_denied(client.call(update(AccessLevel::Read)).await);
+        client.call(update(AccessLevel::Write)).await.expect("owner with Write access");
 
         client.call(request("eventctl/999999", "listMethods", "", "fanda", AccessLevel::Read)).await.expect_err("missing event");
     });
