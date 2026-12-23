@@ -244,7 +244,7 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
         // the API token in the request meta-data tells which event it is
         // opens the event, in Master DB mode the card is written to the event DB cards table and the cards ID is returned,
         // in Replica DB mode it is queued in the qxChangesFeed for QuickEvent and the feed record ID is returned
-        METH_PUSH_READ_CARD, Flags::UserIDRequired, AccessLevel::Read, ReadCard::RPC_TYPE_STR, "i", &[], "",
+        METH_PUSH_READ_CARD, Flags::UserIDRequired, AccessLevel::Read, PushReadCardParams::RPC_TYPE_STR, "i", &[], "",
     ),
 ];
 
@@ -623,9 +623,9 @@ pub(crate) async fn request_handler(
                             })
                         },
                         METH_PUSH_READ_CARD => {
-                            let card = match ReadCard::try_from_rpcvalue(rq.param().unwrap_or_default())
-                                .and_then(|card| card.validate().map(|_| card)) {
-                                Ok(card) => card,
+                            let params = match PushReadCardParams::try_from_rpcvalue(rq.param().unwrap_or_default())
+                                .and_then(|params| params.card.validate().map(|_| params)) {
+                                Ok(params) => params,
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
@@ -633,7 +633,7 @@ pub(crate) async fn request_handler(
                                 open_event(app_state.clone(), event_id, client_cmd_tx.clone()).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 let user_id = sanitize_user_id(&rq).map(str::to_string);
-                                push_read_card(&app_state, event_id, card, user_id, &client_cmd_tx).await
+                                push_read_card(&app_state, event_id, params, user_id, &client_cmd_tx).await
                             })
                         },
                         METH_LIST_EVENTS => m.resolve(EVENTCTL_ROOT_METHODS, async move || {
@@ -996,10 +996,20 @@ struct LateEntryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issuer: Option<String>,
 }
+
+#[derive(Debug, Serialize, Deserialize, RpcTypeStr)]
+struct PushReadCardParams {
+    card: ReadCard,
+    /// Who sent the card, e.g. name of the reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender: Option<String>,
+}
+
 /// Writes the card readout to the master event DB in Master DB mode, returns the `cards` ID.
 /// The master DB is in QuickEvent in Replica DB mode, the card is queued in the qxChangesFeed then,
-/// the feed record ID is returned.
-async fn push_read_card(app_state: &SharedAppState, event_id: EventId, card: ReadCard, user_id: Option<String>, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
+/// the feed record ID is returned. The sender is stored in the feed only, the `cards` table has no column for it.
+async fn push_read_card(app_state: &SharedAppState, event_id: EventId, params: PushReadCardParams, user_id: Option<String>, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
+    let PushReadCardParams { card, sender } = params;
     match app_state.event_db_mode(event_id).await.map_err(anyhow_to_rpc_error)? {
         EventDbMode::Master => {
             let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
@@ -1014,6 +1024,7 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, card: Rea
                 user_id,
                 stage_id: None,
                 change_id: None,
+                sender,
                 data: QxChangeData::ReadCard(card),
             };
             let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
@@ -1064,6 +1075,7 @@ async fn append_late_entry_update(app_state: &SharedAppState, event_id: EventId,
         user_id: Some(user_id),
         stage_id: Some(params.stage_id),
         change_id: params.change_id,
+        sender: None,
         data: QxChangeData::LateEntry(params.late_entry),
     };
     let event = app_state.opened_event(event_id).map_err(anyhow_to_rpc_error)?;
@@ -1337,6 +1349,14 @@ mod tests {
             }
             assert_eq!(node.required_role("unknown"), None, "{path}");
         }
+    }
+
+    #[test]
+    fn push_read_card_params_rpc_type() {
+        assert_eq!(
+            PushReadCardParams::RPC_TYPE_STR,
+            "{{i:cardNumber,i|n:checkTime,i|n:startTime,i|n:finishTime,[{i:code,i:time}]:punches}:card,s|n:sender}",
+        );
     }
 
     #[test]

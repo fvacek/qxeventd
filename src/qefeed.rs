@@ -66,6 +66,7 @@ const MIGRATION_ARRAY: &[M] = &[
     ),
     // trimmed records are kept as a backup, the time of trimming is set instead of deleting them
     M::up("ALTER TABLE qxchanges ADD COLUMN trimmed TEXT;"),
+    M::up("ALTER TABLE qxchanges ADD COLUMN sender TEXT;"),
 ];
 const MIGRATIONS: Migrations = Migrations::from_slice(MIGRATION_ARRAY);
 
@@ -175,6 +176,8 @@ pub(crate) struct QxChangeUpdate {
     pub stage_id: Option<i64>,
     /// `qxchanges` ID of the late entry being changed, `None` for a new one.
     pub change_id: Option<i64>,
+    /// Who sent a read card, e.g. name of the reader, `None` if not known.
+    pub sender: Option<String>,
     pub data: QxChangeData,
 }
 
@@ -187,6 +190,7 @@ pub(crate) struct QxChangeFeedRecord {
     pub user_id: Option<String>,
     pub stage_id: Option<i64>,
     pub change_id: Option<i64>,
+    pub sender: Option<String>,
     pub data_type: String,
     pub data: QxChangeData,
 }
@@ -199,6 +203,7 @@ impl From<QxChangeUpdate> for QxChangeFeedRecord {
             user_id: update.user_id,
             stage_id: update.stage_id,
             change_id: update.change_id,
+            sender: update.sender,
             data_type: update.data.data_type().to_string(),
             data: update.data,
         }
@@ -225,12 +230,12 @@ pub async fn open_qefeed_db(db_file: &str) -> anyhow::Result<Pool> {
 pub(crate) async fn append(db: &Pool, update: &QxChangeUpdate) -> anyhow::Result<i64> {
     let (data_type, data) = (update.data.data_type(), update.data.to_json()?);
     let created = update.created.to_rfc3339();
-    let user_id = update.user_id.clone();
+    let (user_id, sender) = (update.user_id.clone(), update.sender.clone());
     let (stage_id, change_id) = (update.stage_id, update.change_id);
     let id = db.conn(move |conn| {
         conn.query_row(
-            "INSERT INTO qxchanges (created, user_id, stage_id, change_id, data_type, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
-            params![created, user_id, stage_id, change_id, data_type, data],
+            "INSERT INTO qxchanges (created, user_id, stage_id, change_id, sender, data_type, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
+            params![created, user_id, stage_id, change_id, sender, data_type, data],
             |row| row.get(0),
         )
     }).await?;
@@ -276,7 +281,7 @@ pub(crate) async fn read(db: &Pool, ids_above: i64, count: i64) -> anyhow::Resul
     let count = count.min(MAX_READ_RECORDS);
     let rows = db.conn(move |conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, created, user_id, stage_id, change_id, data_type, data FROM qxchanges
+            "SELECT id, created, user_id, stage_id, change_id, sender, data_type, data FROM qxchanges
                 WHERE id > ?1 AND trimmed IS NULL ORDER BY id LIMIT ?2")?;
         stmt.query_map(params![ids_above, count], |row| Ok((
             row.get::<_, i64>(0)?,
@@ -284,12 +289,13 @@ pub(crate) async fn read(db: &Pool, ids_above: i64, count: i64) -> anyhow::Resul
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<i64>>(3)?,
             row.get::<_, Option<i64>>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, Option<String>>(7)?,
         )))?.collect::<Result<Vec<_>, _>>()
     }).await?;
     rows.into_iter()
-        .map(|(id, created, user_id, stage_id, change_id, data_type, data)| {
+        .map(|(id, created, user_id, stage_id, change_id, sender, data_type, data)| {
             Ok(QxChangeUpdate {
                 id,
                 created: DateTime::parse_from_rfc3339(&created)
@@ -297,6 +303,7 @@ pub(crate) async fn read(db: &Pool, ids_above: i64, count: i64) -> anyhow::Resul
                 user_id,
                 stage_id,
                 change_id,
+                sender,
                 data: QxChangeData::from_columns(&data_type, data.as_deref())
                     .map_err(|err| anyhow!("Feed record {id} has invalid {data_type} data: {err}"))?,
             })
@@ -389,12 +396,13 @@ mod tests {
             user_id: Some("eve@example.com".into()),
             stage_id: Some(2),
             change_id,
+            sender: None,
             data: QxChangeData::LateEntry(late_entry),
         }
     }
 
     fn read_card_update(card_number: i64) -> QxChangeUpdate {
-        QxChangeUpdate { id: 0, created: created(), user_id: None, stage_id: None, change_id: None, data: QxChangeData::ReadCard(read_card(card_number)) }
+        QxChangeUpdate { id: 0, created: created(), user_id: None, stage_id: None, change_id: None, sender: None, data: QxChangeData::ReadCard(read_card(card_number)) }
     }
 
     fn new_entry(class_id: i64) -> LateEntry {
@@ -430,7 +438,7 @@ mod tests {
 
             let updates = [
                 late_entry_update(None, Some(new_entry(5))),
-                read_card_update(8001234),
+                QxChangeUpdate { sender: Some("finish".into()), ..read_card_update(8001234) },
                 late_entry_update(Some(7), Some(new_entry(5))),
                 late_entry_update(Some(7), None),
             ];
@@ -528,7 +536,7 @@ mod tests {
         assert_eq!((card.check_time, card.start_time, card.finish_time), (None, Some(SiMillis(5)), None));
         assert_eq!(
             QxChangeFeedRecord::RPC_TYPE_STR,
-            const_format::concatcp!("{i:id,t:created,s|n:user_id,i|n:stage_id,i|n:change_id,s:data_type,", LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|n:data}"),
+            const_format::concatcp!("{i:id,t:created,s|n:user_id,i|n:stage_id,i|n:change_id,s|n:sender,s:data_type,", LateEntry::RPC_TYPE_STR, "|", ReadCard::RPC_TYPE_STR, "|n:data}"),
         );
         let record = QxChangeFeedRecord::from(QxChangeUpdate { id: 1, ..read_card_update(1) }).to_rpcvalue();
         assert_eq!(record.as_map()["data_type"].as_str(), DATA_TYPE_READ_CARD);

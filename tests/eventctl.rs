@@ -2285,7 +2285,11 @@ fn read_card_cpon(card_number: i64) -> String {
 }
 
 fn push_read_card_request(api_token: &str, card: &str, user: &str) -> RpcMessage {
-    with_api_token(request("eventctl", "pushReadCard", card, user, AccessLevel::Read), api_token)
+    with_api_token(request("eventctl", "pushReadCard", &format!(r#"{{"card":{card}}}"#), user, AccessLevel::Read), api_token)
+}
+
+fn push_read_card_with_sender_request(api_token: &str, card: &str, sender: &str, user: &str) -> RpcMessage {
+    with_api_token(request("eventctl", "pushReadCard", &format!(r#"{{"card":{card},"sender":"{sender}"}}"#), user, AccessLevel::Read), api_token)
 }
 
 #[test]
@@ -2308,15 +2312,17 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
             .map(|sig| (sig.shv_path().unwrap_or_default().to_string(), sig.param().cloned().unwrap_or_else(RpcValue::null)))
             .collect();
         assert_eq!(last_id_chng, [(format!("eventctl/{event_id}/qxChangesFeed"), RpcValue::from(1))]);
-        assert_eq!(client.call(push_read_card_request(&api_token, &read_card_cpon(8005678), "reader")).await.unwrap(), RpcValue::from(2));
+        assert_eq!(client.call(push_read_card_with_sender_request(&api_token, &read_card_cpon(8005678), "finish", "reader")).await.unwrap(), RpcValue::from(2));
 
         // invalid or missing token, banned user or invalid param is refused
         let card = read_card_cpon(1);
         let push = |api_token: &str, card: &str, user: &str| push_read_card_request(api_token, card, user);
         assert_error_contains(client.call(push("invalid", &card, "reader")).await, "API token not found");
-        assert_error_contains(client.call(request("eventctl", "pushReadCard", &card, "reader", AccessLevel::Read)).await, "qx_api_token");
+        assert_error_contains(client.call(request("eventctl", "pushReadCard", &format!(r#"{{"card":{card}}}"#), "reader", AccessLevel::Read)).await, "qx_api_token");
         assert_permission_denied(client.call(push(&api_token, &card, "bob")).await);
-        client.call(push(&api_token, "", "reader")).await.expect_err("missing card");
+        for param in ["", r#"{"sender":"finish"}"#] {
+            client.call(with_api_token(request("eventctl", "pushReadCard", param, "reader", AccessLevel::Read), &api_token)).await.expect_err("missing card");
+        }
         client.call(push(&api_token, r#"{"cardNumber":1}"#, "reader")).await.expect_err("incomplete card");
         assert_error_contains(client.call(push(&api_token, r#"{"cardNumber":1,"finishTime":86400000,"punches":[]}"#, "reader")).await, "finishTime");
 
@@ -2336,7 +2342,11 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
         assert_eq!(record["data_type"].as_str(), "ReadCard");
         assert_eq!(record["data"], RpcValue::from_cpon(read_card_cpon(8001234)).unwrap());
         assert!(record["created"].to_cpon().starts_with("d\""), "{}", record["created"].to_cpon());
-        assert_eq!(records[1].as_map()["data"].as_map()["cardNumber"], RpcValue::from(8005678));
+        assert!(record["sender"].is_null());
+        // the sender is next to the card data, not in them
+        let record = records[1].as_map();
+        assert_eq!(record["sender"].as_str(), "finish");
+        assert_eq!(record["data"], RpcValue::from_cpon(read_card_cpon(8005678)).unwrap());
         assert_eq!(call(&mut client, "trim", "1").await.unwrap(), RpcValue::from(1));
         assert_eq!(call(&mut client, "count", "").await.unwrap(), RpcValue::from(1));
 
@@ -2357,7 +2367,8 @@ fn push_read_card_in_master_mode_is_written_to_event_db() {
         let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
         client.signals.clear();
 
-        let card_id = client.call(push_read_card_request(&api_token, &read_card_cpon(8001234), "reader")).await.expect("push read card").as_int();
+        // the sender is accepted, but it is not stored in the card data
+        let card_id = client.call(push_read_card_with_sender_request(&api_token, &read_card_cpon(8001234), "finish", "reader")).await.expect("push read card").as_int();
         let rows = query_rows(&mut client, event_id, &format!(
             "SELECT runId, stageId, stationNumber, siId, checkTime, startTime, finishTime, punches, data FROM cards WHERE id = {card_id}")).await;
         assert_eq!(rows.len(), 1);
