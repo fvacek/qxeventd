@@ -124,6 +124,7 @@ impl State {
             owner: owner.clone(),
             stage_count: default_stage_count(),
             config: QxEventConfig::default(),
+            api_token: None,
         }.to_record();
         record.insert("api_token".to_string(), api_token.clone().into());
         let qxsql = LocalDbSqlApi::new(app_state.db_pool.clone(), rpc_client.clone());
@@ -255,11 +256,6 @@ impl State {
 
     pub async fn event_db_mode(&self, event_id: EventId) -> anyhow::Result<EventDbMode> {
         Ok(self.event_record(event_id).await?.record.db_mode)
-    }
-
-    /// The API token of the event, QuickEvent uses it to access the event.
-    pub async fn event_api_token(&self, event_id: EventId) -> anyhow::Result<String> {
-        Ok(self.event_record(event_id).await?.api_token)
     }
 
     /// The event, if it is open.
@@ -824,11 +820,18 @@ pub(crate) struct EventRecord {
     pub owner: String,
     pub config: QxEventConfig,
     pub db_mode: EventDbMode,
+    /// Set only in the `eventctl:eventRecord` result for a token holder, the owner or a super user.
+    /// Records loaded from the DB do not have it, see [`EventRecordWithToken`], so it is never
+    /// in the [`SIG_EVENT_RECORD_CHNG`] signal, which everybody can receive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[to_record(skip)]
+    #[record_change(skip)]
+    pub api_token: Option<String>,
 }
 
-/// The event record with its API token, which is not a part of [`EventRecord`]. The token is created
-/// with the event and cannot be changed, only the token holder, the owner or a super user can read it
-/// by `eventctl:apiToken`.
+/// The event record with its API token, which is kept apart from the [`EventRecord`], so it is not
+/// sent by accident. The token is created with the event and cannot be changed, only the token holder,
+/// the owner or a super user can read it by `eventctl:eventRecord`.
 #[derive(Debug, Clone)]
 pub(crate) struct EventRecordWithToken {
     pub record: EventRecord,
@@ -886,6 +889,7 @@ impl EventRecordWithToken {
             config: get_field("config")?.as_str()
                 .and_then(|config| serde_json::from_str(config).ok())
                 .unwrap_or_default(),
+            api_token: None,
         };
         let api_token = get_field("api_token")?.as_str().unwrap_or_default().to_string();
         Ok(Self { record, api_token })

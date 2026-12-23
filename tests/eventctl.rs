@@ -98,18 +98,18 @@ fn create_event_and_read_api_token_by_owner_only() {
         assert_eq!(api_token.len(), 10);
 
         // owner needs Read access only
-        let res = read_api_token(&mut client, event_id, "fanda").await.expect("owner can read API token");
-        assert_eq!(res.as_str(), api_token);
+        assert_eq!(read_api_token(&mut client, event_id, "fanda").await.as_ref(), Some(&api_token));
 
-        // stranger with Read access is not
-        assert_permission_denied(read_api_token(&mut client, event_id, "eve").await);
+        // super user can read it too
+        let event_record_rq = |user, access| request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), user, access);
+        let res = client.call(event_record_rq("admin", AccessLevel::Service)).await.unwrap();
+        assert_eq!(res.as_map()["api_token"].as_str(), api_token);
 
-        // stranger with valid api token is
-        let rq = request("eventctl", "apiToken", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
-        let mut meta = rq.meta().clone();
-        meta.insert(QX_API_TOKEN, api_token.as_str().into());
-        let rq = RpcMessage::from_meta(meta).with_param(rq.param().cloned());
-        client.call(rq).await.expect("api token holder can read API token");
+        // stranger with valid api token is, with an invalid one is not
+        let res = client.call(with_api_token(event_record_rq("eve", AccessLevel::Read), &api_token)).await.unwrap();
+        assert_eq!(res.as_map()["api_token"].as_str(), api_token);
+        let res = client.call(with_api_token(event_record_rq("eve", AccessLevel::Read), "invalid")).await.unwrap();
+        assert!(!res.as_map().contains_key("api_token"), "{res}");
 
         // a stranger with Read access can read the event record, it does not contain the API token
         let res = event_record(&mut client, event_id, "eve").await.expect("stranger can read event record");
@@ -127,8 +127,10 @@ async fn event_record(client: &mut TestClient, event_id: i64, user: &str) -> Res
     client.call(request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), user, AccessLevel::Read)).await
 }
 
-async fn read_api_token(client: &mut TestClient, event_id: i64, user: &str) -> Result<RpcValue, shvrpc::rpcmessage::RpcError> {
-    client.call(request("eventctl", "apiToken", &format!(r#"{{"event_id":{event_id}}}"#), user, AccessLevel::Read)).await
+/// API token in the event record, `None` when the user is not allowed to read it
+async fn read_api_token(client: &mut TestClient, event_id: i64, user: &str) -> Option<String> {
+    let record = event_record(client, event_id, user).await.expect("everybody can read event record");
+    record.as_map().get("api_token").map(|token| token.as_str().to_string())
 }
 
 const MEMBERS: &str = r#"{"members":{"olga":"Organizer"}}"#;
@@ -140,10 +142,12 @@ fn organizer_member_cannot_read_api_token() {
         let (event_id, api_token) = create_event(&mut client, "fanda").await;
         update_event_record(&mut client, event_id, &format!(r#"{{"config":{MEMBERS}}}"#), "fanda").await.expect("owner sets members");
 
-        assert_permission_denied(read_api_token(&mut client, event_id, "olga").await);
-        let rq = request("eventctl", "apiToken", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
-        let res = client.call(with_api_token(rq, &api_token)).await.expect("API token holder reads API token");
-        assert_eq!(res.as_str(), api_token);
+        assert_eq!(read_api_token(&mut client, event_id, "olga").await, None);
+        // a banned user cannot read it even with the valid token
+        update_event_record(&mut client, event_id, r#"{"config":{"members":{"eve":"Banned"}}}"#, "fanda").await.expect("owner sets members");
+        let rq = request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read);
+        let res = client.call(with_api_token(rq, &api_token)).await.unwrap();
+        assert!(!res.as_map().contains_key("api_token"), "{res}");
     });
 }
 
@@ -1283,7 +1287,8 @@ fn event_record_change_emits_event_record_chng() {
         update_event_record(&mut client, event_id, &format!(r#"{{"name":"Cup","config":{MEMBERS}}}"#), "fanda").await.expect("owner sets members");
         let signals = take_event_record_chng_signals(&mut client, event_id);
         assert_eq!(signals.len(), 1);
-        // the param is the eventRecord result, it does not expose the API token
+        // the param is the eventRecord result of a stranger, it does not expose the API token, not even for a change made by the owner
+        assert!(!signals[0].as_map().contains_key("api_token"), "{}", signals[0]);
         let record = client.call(request("eventctl", "eventRecord", &format!(r#"{{"event_id":{event_id}}}"#), "eve", AccessLevel::Read)).await.unwrap();
         assert_eq!(signals[0], record);
         assert_eq!(record.as_map()["name"].as_str(), "Cup");
@@ -1808,7 +1813,7 @@ fn late_entries_in_replica_mode_are_stored_in_feed() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
-        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap().as_str().to_string();
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
         // a late entry replicated from the master DB
         let existing_id = update_late_entry(&mut client, event_id, &new_entry(2, 5), "eve@example.com").await.unwrap().as_int();
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
@@ -1928,7 +1933,7 @@ fn changes_queued_in_replica_mode_are_applied_in_master_mode() {
         update_late_entry(&mut client, event_id, &new_entry(3, 6), "eve@example.com").await.unwrap();
         update_late_entry(&mut client, event_id, &change_entry(2, existing_id, 5), "olga").await.unwrap();
         // a read card is queued among the late entries
-        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap().as_str().to_string();
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
         assert_eq!(client.call(push_read_card_request(&api_token, &read_card_cpon(8001234), "reader")).await.unwrap(), RpcValue::from(3));
         update_late_entry(&mut client, event_id, &new_entry(2, 7), "eve@example.com").await.unwrap();
         // queued updates were authorized, they are applied as they are
@@ -2288,7 +2293,7 @@ fn push_read_card_in_replica_mode_is_queued_in_qxchanges_feed() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
-        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap().as_str().to_string();
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
         set_db_mode(&mut client, event_id, "Replica", "fanda").await.unwrap();
         let res = client.call(request("eventctl", "dir", "", "fanda", AccessLevel::Browse)).await.unwrap();
         assert!(res.to_cpon().contains(r#""pushReadCard""#), "{}", res.to_cpon());
@@ -2349,7 +2354,7 @@ fn push_read_card_in_master_mode_is_written_to_event_db() {
     smol::block_on(async {
         let mut client = TestClient::new().await;
         let event_id = open_event_for_late_entries(&mut client).await;
-        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap().as_str().to_string();
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
         client.signals.clear();
 
         let card_id = client.call(push_read_card_request(&api_token, &read_card_cpon(8001234), "reader")).await.expect("push read card").as_int();
