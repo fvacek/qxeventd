@@ -27,10 +27,11 @@ use smol::{lock::{RwLock, RwLockWriteGuard}, channel};
 use crate::eventctlnode::{METH_EVENT_DB_MODE, METH_EVENT_RECORD, METH_EVENT_IS_OPEN, replay_queued_changes};
 use crate::dbsnapshot::{DbSnapshots, SnapshotSlot, remove_stale_snapshot_files};
 use crate::localdbsqlapi::LocalDbSqlApi;
-use crate::eventdb::{import_event_db_file, migrate_event_db};
+use crate::eventdb::{create_event_db_file, import_event_db_file, migrate_event_db};
 use crate::eventsqlapi::LocalEventSqlApi;
 use crate::generate_api_token;
 use crate::global_config;
+use crate::orisimport::OrisImport;
 use crate::qefeed::open_qefeed_db;
 use crate::qxeventconfig::QxEventConfig;
 use crate::rpctype::{RecordChange, RpcTypeStr};
@@ -109,26 +110,15 @@ impl State {
     }
 
     pub async fn create_event(app_state: &SharedAppState, owner: String, rpc_client: ClientCommandSender) -> anyhow::Result<(EventId, String)> {
-        if owner.is_empty() {
-            return Err(anyhow::anyhow!("Owner cannot be empty"));
-        }
+        Self::create_event_from_record(app_state, EventRecord::new(owner)?, rpc_client).await
+    }
+
+    async fn create_event_from_record(app_state: &SharedAppState, event: EventRecord, rpc_client: ClientCommandSender) -> anyhow::Result<(EventId, String)> {
         let api_token = generate_api_token();
-        let mut record = EventRecord {
-            // assigned by the DB, to_record() skips it
-            id: 0,
-            db_mode: EventDbMode::Master,
-            name: String::new(),
-            place: String::new(),
-            date: default_event_date(),
-            time: default_event_time(),
-            owner: owner.clone(),
-            stage_count: default_stage_count(),
-            config: QxEventConfig::default(),
-            api_token: None,
-        }.to_record();
+        let mut record = event.to_record();
         record.insert("api_token".to_string(), api_token.clone().into());
         let qxsql = LocalDbSqlApi::new(app_state.db_pool.clone(), rpc_client.clone());
-        let event_id = qxsql.create_record_with_recchng("events", &record, Some(owner)).await?;
+        let event_id = qxsql.create_record_with_recchng("events", &record, Some(event.owner)).await?;
         let event_id = event_id.as_int().ok_or_else(|| anyhow!("Created event has non-integer id: {event_id}"))?;
         // QuickEvent could not log in to the broker without the mount point, so do not leave such an event behind.
         if let Err(err) = Self::set_qe_mount_point_in_broker(Some(event_id), &api_token, &rpc_client).await {
@@ -138,6 +128,44 @@ impl State {
             return Err(anyhow!("Failed to register mount point of event {event_id}: {err}"));
         }
         info!("Created event {event_id}");
+        Ok((event_id, api_token))
+    }
+
+    /// Creates an event with the data of the ORIS event `oris_id`. The event is created
+    /// after all the data are downloaded and stored in a temporary event DB.
+    pub async fn create_event_oris_import(app_state: &SharedAppState, owner: String, oris_id: i64, rpc_client: ClientCommandSender) -> anyhow::Result<(EventId, String)> {
+        let mut record = EventRecord::new(owner)?;
+        let import = OrisImport::download(&global_config().oris_url, oris_id).await?;
+        record.name = import.event.name.clone();
+        record.place = import.event.place.clone();
+        record.date = import.event.date.clone();
+        if let Some(time) = &import.event.time {
+            record.time = time.clone();
+        }
+        record.stage_count = import.event.stage_starts.len() as i64;
+
+        let tmp_file = temporary_db_file(format!("{}/oris-import-tmp-{:016x}", global_config().data_dir, rand::random::<u64>()));
+        // The blocking task owns the guard, see commit_pushed_event_db()
+        let (tmp_file, record) = smol::unblock(move || {
+            create_event_db_file(&tmp_file, &record, |conn| import.write_to_event_db(conn))
+                .map(|()| (tmp_file, record))
+        }).await
+            .map_err(|err| anyhow!("Failed to store ORIS event {oris_id}: {err:#}"))?;
+
+        let (event_id, api_token) = Self::create_event_from_record(app_state, record, rpc_client.clone()).await?;
+        let installed = async {
+            std::fs::create_dir_all(format!("{}/{event_id}", global_config().data_dir))?;
+            Self::install_event_db(app_state.clone(), event_id, &tmp_file, rpc_client.clone()).await
+        }.await;
+        if let Err(err) = installed {
+            if let Err(e) = Self::delete_event(app_state, event_id, rpc_client).await {
+                error!("Failed to delete event {event_id} created without imported data: {e}");
+            }
+            return Err(err);
+        }
+        // The file has been moved into place, there is nothing left to clean up.
+        DropGuard::dismiss(tmp_file);
+        info!("Imported ORIS event {oris_id} as event {event_id}");
         Ok((event_id, api_token))
     }
 
@@ -277,13 +305,7 @@ impl State {
         info!("commit pushed event db: {pushed_file}");
         // Removes the decompressed file and its SQLite journal files on any failure, including
         // a panic or cancellation of this future. Once it is installed, there is nothing left to remove.
-        let tmp_file = DropGuard::new(format!("{pushed_file}.inflate-tmp-{:016x}", rand::random::<u64>()), |path| {
-            for file in [format!("{path}-journal"), format!("{path}-wal"), format!("{path}-shm"), path] {
-                if let Err(err) = std::fs::remove_file(&file) && err.kind() != std::io::ErrorKind::NotFound {
-                    warn!("Failed to remove temporary file {file}: {err}");
-                }
-            }
-        });
+        let tmp_file = temporary_db_file(format!("{pushed_file}.inflate-tmp-{:016x}", rand::random::<u64>()));
 
         // Decode and verify before closing the event so an invalid upload does not interrupt
         // a currently running event.
@@ -829,6 +851,28 @@ pub(crate) struct EventRecord {
     pub api_token: Option<String>,
 }
 
+impl EventRecord {
+    /// Record of an event to be created
+    fn new(owner: String) -> anyhow::Result<Self> {
+        if owner.is_empty() {
+            bail!("Owner cannot be empty");
+        }
+        Ok(Self {
+            // assigned by the DB, to_record() skips it
+            id: 0,
+            db_mode: EventDbMode::Master,
+            name: String::new(),
+            place: String::new(),
+            date: default_event_date(),
+            time: default_event_time(),
+            owner,
+            stage_count: default_stage_count(),
+            config: QxEventConfig::default(),
+            api_token: None,
+        })
+    }
+}
+
 /// The event record with its API token, which is kept apart from the [`EventRecord`], so it is not
 /// sent by accident. The token is created with the event and cannot be changed, only the token holder,
 /// the owner or a super user can read it by `eventctl:eventRecord`.
@@ -1001,6 +1045,17 @@ fn deflate_file(in_file: &str, zlib_file: &str) -> std::io::Result<()> {
     std::io::copy(&mut std::fs::File::open(in_file)?, &mut encoder)?;
     encoder.finish()?;
     Ok(())
+}
+
+/// Removes the DB file and its SQLite journal files when dropped.
+fn temporary_db_file(path: String) -> DropGuard<String, impl FnOnce(String) + Send + 'static> {
+    DropGuard::new(path, |path| {
+        for file in [format!("{path}-journal"), format!("{path}-wal"), format!("{path}-shm"), path] {
+            if let Err(err) = std::fs::remove_file(&file) && err.kind() != std::io::ErrorKind::NotFound {
+                warn!("Failed to remove temporary file {file}: {err}");
+            }
+        }
+    })
 }
 
 fn event_db_file(event_id: EventId) -> String {

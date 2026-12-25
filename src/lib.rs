@@ -35,6 +35,7 @@ mod runchange;
 mod qxeventconfig;
 mod qe;
 mod qefeed;
+mod orisimport;
 
 pub use eventctlnode::QX_API_TOKEN;
 pub use filenode::FileStat;

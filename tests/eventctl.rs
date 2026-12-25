@@ -12,7 +12,7 @@ use shvproto::RpcValue;
 use shvrpc::{RpcMessage, RpcMessageMetaTags};
 use shvrpc::metamethod::AccessLevel;
 
-use common::{TestClient, assert_permission_denied, create_event, create_event_with_own_db, data_dir, request};
+use common::{TestClient, assert_permission_denied, create_event, create_event_with_own_db, data_dir, request, reserve_event_with_own_db};
 use qxeventd::{FileStat, QX_API_TOKEN};
 
 const SHA1_123456789: [u8; 20] = [
@@ -2435,7 +2435,7 @@ fn list_methods_returns_minimal_roles() {
             }
         }
 
-        // createEvent and the methods which are not for Anyone, except pushReadCard, need the Write access level
+        // createEvent, createEventOrisImport and the methods which are not for Anyone, except pushReadCard, need the Write access level
         for (access, callable) in [(AccessLevel::Read, false), (AccessLevel::Write, true)] {
             let res = client.call(list("eve", access)).await.unwrap();
             let item = res.as_map()["methods"].as_list().iter().map(RpcValue::as_map).find(|item| item["method"].as_str() == "createEvent").unwrap().clone();
@@ -2444,7 +2444,7 @@ fn list_methods_returns_minimal_roles() {
         let res = client.call(list("fanda", AccessLevel::Read)).await.unwrap();
         for item in res.as_map()["methods"].as_list().iter().map(RpcValue::as_map) {
             let callable = match item["method"].as_str() {
-                "createEvent" => false,
+                "createEvent" | "createEventOrisImport" => false,
                 "pushReadCard" => true,
                 _ => item["min_role"].as_str() == "Anyone",
             };
@@ -2456,5 +2456,91 @@ fn list_methods_returns_minimal_roles() {
         client.call(update(AccessLevel::Write)).await.expect("owner with Write access");
 
         client.call(request("eventctl/999999", "listMethods", "", "fanda", AccessLevel::Read)).await.expect_err("missing event");
+    });
+}
+
+fn create_event_oris_import_rq(oris_id: i64, user: &str, access: AccessLevel) -> RpcMessage {
+    request("eventctl", "createEventOrisImport", &format!(r#"{{"oris_id":{oris_id}}}"#), user, access)
+}
+
+/// All the rows of the event DB query, values are separated by `|`
+async fn query_text_rows(client: &mut TestClient, event_id: i64, query: &str) -> Vec<String> {
+    let res = client.call(request(&format!("eventctl/{event_id}/sql"), "query", &format!(r#"["{query}"]"#), "eve", AccessLevel::Read)).await.unwrap();
+    res.as_map()["rows"].as_list().iter()
+        .map(|row| row.as_list().iter()
+            .map(|value| if value.is_string() { value.as_str().to_string() } else { value.to_cpon() })
+            .collect::<Vec<_>>().join("|"))
+        .collect()
+}
+
+#[test]
+fn import_oris_stage_event() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = reserve_event_with_own_db(&mut client, "fanda").await;
+        let res = client.call(create_event_oris_import_rq(100, "fanda", AccessLevel::Write)).await.unwrap();
+        assert_eq!(res.as_map()["event_id"].as_int(), event_id);
+        assert_eq!(res.as_map()["api_token"].as_str().len(), 10);
+
+        let record = event_record(&mut client, event_id, "fanda").await.unwrap();
+        let field = |name: &str| record.as_map()[name].as_str().to_string();
+        assert_eq!(["name", "place", "date", "time", "owner", "db_mode"].map(field),
+            ["Dvě & etapy", "Brno 'Lesná'", "2026-07-04", "14:00:00", "fanda", "Master"]);
+        assert_eq!(record.as_map()["stage_count"].as_int(), 2);
+
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT id, cvalue FROM config WHERE id LIKE 'event.%' OR id LIKE 'stage.%' ORDER BY id").await, [
+            "event.currentStageId|1", "event.date|2026-07-04", "event.director|Dita Ředitelová", "event.disciplineId|13", "event.importId|100",
+            "event.mainReferee|", "event.name|Dvě & etapy", "event.place|Brno 'Lesná'", "event.sportId|1", "event.stageCount|2", "event.time|14:00:00",
+            "stage.1.startDateTime|2026-07-04T14:00:00+02:00", "stage.2.startDateTime|2026-07-05T09:30:00+02:00",
+        ]);
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT classId, name, stageId, relayLegCount FROM classdefs JOIN classes ON classes.id=classId ORDER BY classId, stageId").await,
+            ["11|H21|1|null", "11|H21|2|null", "12|D21|1|null", "12|D21|2|null"]);
+        // the second one is in the entries only
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT abbr, name, importId FROM clubs ORDER BY importId").await, ["ABC|Klub ABC|5", "00F|OK Fern|6"]);
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT firstName, lastName, registration, classId, iofId, siId, country, note, importId FROM competitors ORDER BY importId").await, [
+            "Jan|Novák|ABC8001|11|777|8001|Česká republika|null|1001",
+            "Eva|O'Fern|00F0001|12|null|null|Česká republika|late, please|1002",
+        ]);
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT lastName, stageId, runs.siId, isRunning, cardLent FROM runs JOIN competitors ON competitors.id=competitorId ORDER BY competitors.importId, stageId").await,
+            ["Novák|1|8001|1|0", "Novák|2|8001|1|0", "O'Fern|1|null|0|1", "O'Fern|2|null|1|1"]);
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT firstName, lastName, registration, clubAbbr, country, siId, importId FROM registrations ORDER BY importId").await,
+            ["Jan|Novák|ABC8001|ABC|CZE|8001|1", "Eva|Malá|ABC8051|ABC|CZE|null|2"]);
+    });
+}
+
+#[test]
+fn import_oris_relay_event() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = reserve_event_with_own_db(&mut client, "fanda").await;
+        client.call(create_event_oris_import_rq(200, "fanda", AccessLevel::Write)).await.unwrap();
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT classId, stageId, relayLegCount FROM classdefs").await, ["21|1|3"]);
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT club, name, classId, importId FROM relays").await, ["ABC|2|21|2001"]);
+        // nobody runs the second leg
+        assert_eq!(query_text_rows(&mut client, event_id, "SELECT leg, lastName, runs.siId, stageId, relayId=relays.id FROM runs JOIN competitors ON competitors.id=competitorId JOIN relays ORDER BY leg").await,
+            ["1|Novák|8001|1|1", "3|Malá|null|1|1"]);
+    });
+}
+
+#[test]
+fn failed_oris_import_creates_no_event() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let err = client.call(create_event_oris_import_rq(999, "fanda", AccessLevel::Write)).await.unwrap_err();
+        assert!(err.message.contains("ID not valid"), "{err}");
+        // entries of event 300 and registrations of event 400 are not available
+        for (oris_id, agenda) in [(300, "agenda=entries"), (400, "agenda=registration")] {
+            let err = client.call(create_event_oris_import_rq(oris_id, "fanda", AccessLevel::Write)).await.unwrap_err();
+            assert!(err.message.contains(agenda) && err.message.contains("Žádný závod nebyl nalezen"), "{err}");
+        }
+        client.call(create_event_oris_import_rq(100, "fanda", AccessLevel::Read)).await.expect_err("Write access is required");
+
+        // nothing is left behind, if the event cannot be registered in the broker
+        client.broker_mounts_available = false;
+        client.call(create_event_oris_import_rq(100, "fanda", AccessLevel::Write)).await.unwrap_err();
+        let events = client.call(request("eventctl", "listEvents", "", "fanda", AccessLevel::Read)).await.unwrap();
+        assert!(events.as_list().is_empty(), "{events}");
     });
 }

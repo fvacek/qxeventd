@@ -17,7 +17,7 @@ const KEY_TIME: &str = "event.time";
 const KEY_DIRECTOR: &str = "event.director";
 const KEY_MAIN_REFEREE: &str = "event.mainReferee";
 
-fn stage_start_date_time_key(stage: usize) -> String {
+pub(crate) fn stage_start_date_time_key(stage: usize) -> String {
     format!("stage.{stage}.startDateTime")
 }
 

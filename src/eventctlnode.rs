@@ -89,13 +89,13 @@ impl EventCtlNode {
     /// `None` means that nobody can call it, so a method forgotten here is not open to everybody.
     ///
     /// The methods for `Anyone` need the Read access level, the others need Write, which the broker
-    /// grants to all authorized users. `createEvent` needs Write too, there is no event to have a role in yet.
+    /// grants to all authorized users. `createEvent` and `createEventOrisImport` need Write too, there is no event to have a role in yet.
     /// `pushReadCard` needs Read only, it is authorized by the API token.
     fn required_role(&self, method: &str) -> Option<EventRole> {
         use EventRole::*;
         Some(match self {
             Self::Root => match method {
-                METH_LIST_EVENTS | METH_EVENT_RECORD | METH_OPEN_EVENT | METH_OPEN_EVENT_API_TOKEN | METH_CREATE_EVENT => Anyone,
+                METH_LIST_EVENTS | METH_EVENT_RECORD | METH_OPEN_EVENT | METH_OPEN_EVENT_API_TOKEN | METH_CREATE_EVENT | METH_CREATE_EVENT_ORIS_IMPORT => Anyone,
                 METH_PUSH_READ_CARD => TokenHolder,
                 METH_UPDATE_EVENT_RECORD | METH_DELETE_EVENT => Owner,
                 _ => return None,
@@ -163,6 +163,13 @@ struct CreateEventParam {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
+struct CreateEventOrisImportParam {
+    oris_id: i64,
+    /// Used only if the caller is a super user, like in `createEvent`, the caller by default
+    owner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, RpcTypeStr)]
 struct CreateEventResult {
     event_id: EventId,
     api_token: String,
@@ -205,6 +212,7 @@ struct ListEventsResult {
 }
 
 const METH_CREATE_EVENT: &str = "createEvent";
+const METH_CREATE_EVENT_ORIS_IMPORT: &str = "createEventOrisImport";
 const METH_OPEN_EVENT: &str = "openEvent";
 const METH_OPEN_EVENT_API_TOKEN: &str = "openEventApiToken";
 const METH_UPDATE_EVENT_RECORD: &str = "updateEventRecord";
@@ -218,6 +226,13 @@ const EVENTCTL_ROOT_METHODS: &[MetaMethod] = &[
         // the caller owns the created event, only a SuperUser can create one for somebody else
         // there is no event to have a role in yet, so it is guarded by the broker access level only
         METH_CREATE_EVENT, Flags::UserIDRequired, AccessLevel::Write, CreateEventParam::RPC_TYPE_STR, CreateEventResult::RPC_TYPE_STR, &[], "",
+    ),
+    MetaMethod::new_static(
+        // like createEvent, the event is filled in with classes, clubs, entries and runner registrations from ORIS
+        // no event is created unless all of them are imported
+        // it can take tens of seconds, delay responses are sent meanwhile
+        METH_CREATE_EVENT_ORIS_IMPORT, Flags::UserIDRequired, AccessLevel::Write, CreateEventOrisImportParam::RPC_TYPE_STR, CreateEventResult::RPC_TYPE_STR, &[],
+        "Create event with data imported from https://oris.ceskyorientak.cz",
     ),
     MetaMethod::new_static(
         METH_OPEN_EVENT, Flags::None, AccessLevel::Read, EventIdParam::RPC_TYPE_STR, OpenEventResult::RPC_TYPE_STR, &[], "",
@@ -495,6 +510,34 @@ fn is_dir_or_ls(mm: &MetaMethod) -> bool {
     mm.name == META_METHOD_DIR.name || mm.name == META_METHOD_LS.name
 }
 
+/// The caller owns the created event, only a super user can create one for somebody else.
+fn new_event_owner(rq: &RpcMessage, owner: Option<String>) -> Result<String, RpcError> {
+    match owner {
+        Some(owner) if is_super_user(rq) => Ok(owner),
+        _ => sanitize_user_id(rq).map(str::to_string)
+            .ok_or_else(|| str_to_rpc_error("user id is required")),
+    }
+}
+
+/// Sends delay responses to the request until `future` is done, so the caller does not time out,
+/// the default timeout of SHV clients is 5 seconds.
+async fn with_delay_responses<T>(rq: &RpcMessage, client_cmd_tx: &ClientCommandSender, future: impl Future<Output = T>) -> T {
+    const PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
+    let send_delays = async {
+        loop {
+            smol::Timer::after(PERIOD).await;
+            if let Ok(mut resp) = rq.prepare_response() {
+                // the progress is not known
+                resp.set_delay(0.);
+                if let Err(err) = client_cmd_tx.send_message(resp) {
+                    warn!("Failed to send delay response: {err}");
+                }
+            }
+        }
+    };
+    smol::future::or(future, send_delays).await
+}
+
 fn permission_denied(msg: &str) -> RpcError {
     warn!("Permission denied: {msg}");
     RpcError::new(RpcErrorCode::PermissionDenied, msg.to_string())
@@ -559,13 +602,21 @@ pub(crate) async fn request_handler(
                                 Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
                             };
                             m.resolve(EVENTCTL_ROOT_METHODS, async move || {
-                                let owner = if is_super_user(&rq) {
-                                    p.owner
-                                } else {
-                                    sanitize_user_id(&rq).map(str::to_string)
-                                        .ok_or_else(|| str_to_rpc_error("user id is required"))?
-                                };
+                                let owner = new_event_owner(&rq, Some(p.owner))?;
                                 let (event_id, api_token) = State::create_event(&app_state, owner, client_cmd_tx.clone()).await
+                                    .map_err(anyhow_to_rpc_error)?;
+                                Ok(CreateEventResult { event_id, api_token }.to_rpcvalue())
+                            })
+                        },
+                        METH_CREATE_EVENT_ORIS_IMPORT => {
+                            let p = match CreateEventOrisImportParam::try_from_rpcvalue(rq.param().unwrap_or_default()) {
+                                Ok(params) => params,
+                                Err(err) => return resolve_error(&m, EVENTCTL_ROOT_METHODS, err),
+                            };
+                            m.resolve(EVENTCTL_ROOT_METHODS, async move || {
+                                let owner = new_event_owner(&rq, p.owner)?;
+                                let import = State::create_event_oris_import(&app_state, owner, p.oris_id, client_cmd_tx.clone());
+                                let (event_id, api_token) = with_delay_responses(&rq, &client_cmd_tx, import).await
                                     .map_err(anyhow_to_rpc_error)?;
                                 Ok(CreateEventResult { event_id, api_token }.to_rpcvalue())
                             })
@@ -1340,7 +1391,7 @@ mod tests {
                 // the broker sends the user ID only for such a method
                 assert!(role == EventRole::Anyone || mm.flags.contains(Flags::UserIDRequired), "{path}:{} is not UserIDRequired", mm.name);
                 let access = match mm.name.as_ref() {
-                    METH_CREATE_EVENT => AccessLevel::Write,
+                    METH_CREATE_EVENT | METH_CREATE_EVENT_ORIS_IMPORT => AccessLevel::Write,
                     METH_PUSH_READ_CARD => AccessLevel::Read,
                     _ if role == EventRole::Anyone => AccessLevel::Read,
                     _ => AccessLevel::Write,

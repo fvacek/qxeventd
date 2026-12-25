@@ -43,15 +43,7 @@ pub async fn migrate_event_db(db_file: &str, event_data: &EventRecord, client_co
     pool.conn_mut(|conn| Ok(migrate_event_db_connection(conn))).await??;
     let qxsql = LocalDbSqlApi::new(pool.clone(), client_command_sender);
     if !db_file_exists {
-        let config_entries = [
-            ("event.name", event_data.name.clone()),
-            ("event.place", event_data.place.clone()),
-            ("event.stageCount", event_data.stage_count.to_string()),
-            ("event.date", event_data.date.clone()),
-            ("event.time", event_data.time.clone()),
-        ];
-
-        for (key, value) in config_entries {
+        for (key, value) in event_config_entries(event_data) {
             qxsql.exec("INSERT INTO config (id, cvalue) VALUES (:id, :cvalue)", Some(&record_from_slice(&[
                 ("id", key.into()),
                 ("cvalue", value.into()),
@@ -61,6 +53,33 @@ pub async fn migrate_event_db(db_file: &str, event_data: &EventRecord, client_co
     info!("Migration of: {db_file} OK");
 
     Ok(pool)
+}
+
+/// Values of the event record stored in the event DB `config` table.
+fn event_config_entries(event: &EventRecord) -> [(&'static str, String); 5] {
+    [
+        ("event.name", event.name.clone()),
+        ("event.place", event.place.clone()),
+        ("event.stageCount", event.stage_count.to_string()),
+        ("event.date", event.date.clone()),
+        ("event.time", event.time.clone()),
+    ]
+}
+
+/// Creates a new event database file filled in by `write_data`, which is called in a transaction. Blocking.
+/// The file is in the rollback journal mode, so it can be moved, like the one of [`import_event_db_file`].
+pub fn create_event_db_file(db_file: &str, event: &EventRecord, write_data: impl FnOnce(&Connection) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    create_file_path(db_file)?;
+    let mut conn = Connection::open(db_file)?;
+    migrate_event_db_connection(&mut conn)?;
+    let tx = conn.transaction()?;
+    for (key, value) in event_config_entries(event) {
+        tx.execute("INSERT INTO config (id, cvalue) VALUES (?1, ?2)", [key, &value])?;
+    }
+    write_data(&tx)?;
+    tx.commit()?;
+    conn.close().map_err(|(_, err)| err)?;
+    Ok(())
 }
 
 /// Checks that the file can be opened as an event database, migrates it, so it can be
