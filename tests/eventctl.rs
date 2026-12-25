@@ -637,7 +637,7 @@ fn push_db_commit_migrates_older_database() {
         let snapshot = pull_event_db(&mut client, event_id).await;
         let ((), modified) = with_event_db_image(&snapshot, |conn| {
             conn.execute("UPDATE config SET cvalue = 'pushed' WHERE id = 'event.name'", []).unwrap();
-            conn.execute("UPDATE config SET cvalue = '30800' WHERE id = 'db.version'", []).unwrap();
+            conn.execute("UPDATE config SET cvalue = '30900' WHERE id = 'db.version'", []).unwrap();
             conn.execute_batch("ALTER TABLE config RENAME COLUMN id TO ckey").unwrap();
         });
 

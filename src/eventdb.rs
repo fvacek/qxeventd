@@ -124,6 +124,7 @@ fn read_event_record_change(conn: &Connection) -> anyhow::Result<EventRecordChan
 /// Migrates the event DB to the latest version, atomically. The version is stored
 /// in the `db.version` config value, a database exported by QuickEvent has it set too.
 /// An empty database gets the [`CREATE_EVENT_DB_SQL`] schema first.
+/// A database older than [`CREATE_EVENT_DB_VERSION`] is rejected, like in QuickEvent.
 fn migrate_event_db_connection(conn: &mut Connection) -> anyhow::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let table_count: i64 = tx.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table'", [], |row| row.get(0))?;
@@ -135,6 +136,12 @@ fn migrate_event_db_connection(conn: &mut Connection) -> anyhow::Result<()> {
     let latest = latest_db_version();
     if version > latest {
         anyhow::bail!("Event DB version {version} is newer than the latest supported version {latest}");
+    }
+    // The migrations start from this version, some of them could succeed on an older DB
+    // and leave it without the schema changes made before.
+    if version < CREATE_EVENT_DB_VERSION {
+        anyhow::bail!("Event DB version {version} is too old, the oldest supported version is {CREATE_EVENT_DB_VERSION}. \
+            Import the file to QuickEvent (File / Import / Event) to convert it to the current version");
     }
     let current = version;
     for migration in MIGRATIONS.iter().filter(|m| m.version > current) {
@@ -510,6 +517,18 @@ mod tests {
         migrate_event_db_connection(&mut conn).unwrap();
         conn.execute("UPDATE config SET cvalue = ?1 WHERE id = 'db.version'", [(latest_db_version() + 1).to_string()]).unwrap();
         assert!(migrate_event_db_connection(&mut conn).is_err());
+    }
+
+    #[test]
+    fn too_old_db_is_rejected() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(CREATE_EVENT_DB_SQL).unwrap();
+        let old_version = CREATE_EVENT_DB_VERSION - 100;
+        conn.execute("UPDATE config SET cvalue = ?1 WHERE ckey = 'db.version'", [old_version.to_string()]).unwrap();
+        let err = migrate_event_db_connection(&mut conn).unwrap_err().to_string();
+        assert!(err.contains("too old"), "{err}");
+        // the DB is left untouched
+        assert_eq!(read_db_version(&conn).unwrap(), old_version);
     }
 
     #[test]
