@@ -154,7 +154,7 @@ impl State {
 
         let (event_id, api_token) = Self::create_event_from_record(app_state, record, rpc_client.clone()).await?;
         let installed = async {
-            std::fs::create_dir_all(format!("{}/{event_id}", global_config().data_dir))?;
+            std::fs::create_dir_all(event_dir(event_id))?;
             Self::install_event_db(app_state.clone(), event_id, &tmp_file, rpc_client.clone()).await
         }.await;
         if let Err(err) = installed {
@@ -477,6 +477,7 @@ impl State {
         }
     }
 
+    /// Deletes the event record and the event directory with all its data.
     pub async fn delete_event(app_state: &SharedAppState, event_id: EventId, rpc_client: ClientCommandSender) -> anyhow::Result<bool> {
         log::info!("Deleting event {}", event_id);
         let db_pool = app_state.db_pool.clone();
@@ -486,9 +487,21 @@ impl State {
         // so it can be retried.
         Self::set_qe_mount_point_in_broker(None, &event.api_token, &rpc_client).await
             .map_err(|e| anyhow!("Failed to remove mount point of event {event_id}: {e}"))?;
-        Self::close_event(app_state, event_id, rpc_client.clone()).await?;
+        // Held until the directory is removed, so the event cannot be opened again, nor a pushed DB
+        // installed meanwhile. A commit still running fails then, because its decompressed file is gone.
+        let lifecycle = app_state.lifecycle.write().await;
+        app_state.close_event_locked(&lifecycle, event_id, rpc_client.clone()).await?;
         let qxsql = LocalDbSqlApi::new(db_pool, rpc_client);
         let was_deleted = qxsql.delete_record_with_recchng("events", event_id.into(), None).await?;
+        if was_deleted {
+            // The record is gone, so the deletion cannot be repeated, the failure is logged only.
+            if let Err(err) = smol::unblock(move || std::fs::remove_dir_all(event_dir(event_id))).await
+                && err.kind() != std::io::ErrorKind::NotFound {
+                error!("Failed to remove directory of deleted event {event_id}: {err}");
+            }
+        }
+        drop(lifecycle);
+        app_state.db_snapshots.event(event_id).invalidate().await;
         Ok(was_deleted)
     }
 
@@ -1058,8 +1071,13 @@ fn temporary_db_file(path: String) -> DropGuard<String, impl FnOnce(String) + Se
     })
 }
 
+/// Directory with all the files of the event.
+fn event_dir(event_id: EventId) -> String {
+    format!("{}/{event_id}", global_config().data_dir)
+}
+
 fn event_db_file(event_id: EventId) -> String {
-    format!("{}/{event_id}/event.qbe", global_config().data_dir)
+    format!("{}/event.qbe", event_dir(event_id))
 }
 
 /// QuickEvent feed DB, see [`crate::qefeed`].

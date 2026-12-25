@@ -46,7 +46,9 @@ impl Snapshot {
     }
 
     fn delete_file(self) {
-        if let Err(err) = std::fs::remove_file(&self.file) {
+        if let Err(err) = std::fs::remove_file(&self.file)
+            // it is deleted with the event directory
+            && err.kind() != std::io::ErrorKind::NotFound {
             warn!("Failed to delete event DB snapshot {}: {err}", self.file);
         }
     }

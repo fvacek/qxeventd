@@ -324,6 +324,41 @@ fn delete_event() {
     });
 }
 
+/// A client deletes the event it created for an import which failed
+#[test]
+fn delete_event_after_failed_push_removes_its_directory() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        let dir = format!("{}/{event_id}", data_dir());
+        let data = b"not a database";
+        push_db_call(&mut client, event_id, "write", chunk(0, &compress(data))).await.unwrap();
+        push_db_call(&mut client, event_id, "commit", sha1_of(data)).await.expect_err("not a database");
+        assert!(std::fs::exists(&dir).unwrap());
+
+        client.call(request("eventctl", "deleteEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Write)).await.unwrap();
+        assert!(!std::fs::exists(&dir).unwrap());
+    });
+}
+
+#[test]
+fn delete_open_event_removes_its_directory() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let (event_id, _api_token) = create_event_with_own_db(&mut client, "fanda").await;
+        client.call(request("eventctl", "openEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Read)).await.unwrap();
+        // creates the snapshot file too
+        pull_event_db(&mut client, event_id).await;
+        let dir = format!("{}/{event_id}", data_dir());
+        assert!(std::fs::exists(format!("{dir}/event.qbe")).unwrap());
+
+        client.call(request("eventctl", "deleteEvent", &format!(r#"{{"event_id":{event_id}}}"#), "fanda", AccessLevel::Write)).await.unwrap();
+        assert!(!std::fs::exists(&dir).unwrap());
+        let res = client.call(request("eventctl", "ls", "", "fanda", AccessLevel::Browse)).await.unwrap();
+        assert_eq!(res.to_cpon(), "[]");
+    });
+}
+
 #[test]
 fn list_events_returns_typed_items() {
     smol::block_on(async {
