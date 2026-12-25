@@ -165,6 +165,14 @@ fn config_key_column(conn: &Connection) -> anyhow::Result<&'static str> {
     Ok(if has_ckey { "ckey" } else { "id" })
 }
 
+/// Empty event DB of the latest version.
+#[cfg(test)]
+pub(crate) fn create_event_db_in_memory() -> anyhow::Result<Connection> {
+    let mut conn = Connection::open_in_memory()?;
+    migrate_event_db_connection(&mut conn)?;
+    Ok(conn)
+}
+
 fn read_db_version(conn: &Connection) -> anyhow::Result<i64> {
     let version: Option<String> = conn
         .query_row(&format!("SELECT CAST(cvalue AS TEXT) FROM config WHERE {} = 'db.version'", config_key_column(conn)?), [], |row| row.get(0))

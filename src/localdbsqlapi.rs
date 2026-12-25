@@ -1,5 +1,5 @@
 use anyhow::Context;
-use async_sqlite::rusqlite::types::ValueRef;
+use async_sqlite::rusqlite::{Connection, TransactionBehavior, types::ValueRef};
 use async_trait::async_trait;
 use qxsql::{DbValue, RecChng, RecId, RecSqlCommand, sql::{DbField, ExecResult, QueryResult}};
 use qxsql::sql::Record;
@@ -13,6 +13,18 @@ impl LocalDbSqlApi {
     pub async fn query_read_only(&self, query: &str, params: Option<&Record>) -> anyhow::Result<QueryResult> {
         let empty_params = Record::default();
         sql_query(&self.0, query, params.unwrap_or(&empty_params), true).await
+    }
+    /// Runs `func` in a transaction, it is rolled back on an error.
+    pub async fn transaction<T: Send + 'static>(&self, func: impl FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+        // The closure can fail only with an SQLite error, so the result of `func` is passed inside.
+        self.0.conn_mut(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = func(&tx);
+            if result.is_ok() {
+                tx.commit()?;
+            }
+            Ok(result)
+        }).await?
     }
     pub fn new(pool: async_sqlite::Pool, client_command_sender: ClientCommandSender) -> Self {
         Self(pool, Some(client_command_sender))
@@ -113,13 +125,15 @@ fn read_query_result(stmt: &mut async_sqlite::rusqlite::Statement<'_>, param_ref
 fn sql_transaction_batch(conn: &mut async_sqlite::rusqlite::Connection, commands: &[RecSqlCommand]) -> anyhow::Result<Vec<RecId>> {
     let tx = conn.transaction_with_behavior(async_sqlite::rusqlite::TransactionBehavior::Immediate)?;
     let ids = commands.iter().enumerate()
-        .map(|(ix, command)| sql_batch_command(&tx, command).with_context(|| format!("Batch command {ix}")))
+        .map(|(ix, command)| exec_rec_command(&tx, command).with_context(|| format!("Batch command {ix}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
     tx.commit()?;
     Ok(ids)
 }
 
-fn sql_batch_command(conn: &async_sqlite::rusqlite::Connection, command: &RecSqlCommand) -> anyhow::Result<RecId> {
+/// Executes a single command, returns ID of the affected record. It is an error if there is none.
+/// It does not open a transaction, the caller has to, if more commands belong together.
+pub(crate) fn exec_rec_command(conn: &async_sqlite::rusqlite::Connection, command: &RecSqlCommand) -> anyhow::Result<RecId> {
     let (query, params) = command.to_query()?;
     let params = process_record_params(&params)?;
     let result = read_query_result(&mut conn.prepare(&query)?, &create_param_refs(&params))?;

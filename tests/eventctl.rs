@@ -2424,6 +2424,38 @@ fn push_read_card_in_master_mode_is_written_to_event_db() {
 }
 
 #[test]
+fn push_read_card_in_master_mode_sets_run_result() {
+    smol::block_on(async {
+        let mut client = TestClient::new().await;
+        let event_id = open_event_with_runs(&mut client).await;
+        for sql in [
+            "INSERT INTO config (id, cvalue) VALUES ('stage.2.startDateTime', '2026-12-01T10:00:00+01:00')",
+            "INSERT INTO codes (id, code) VALUES (1, 31), (2, 32), (3, 33)",
+            "INSERT INTO courses (id, name) VALUES (1, 'A'), (2, 'B')",
+            "INSERT INTO coursecodes (courseId, position, codeId) VALUES (1, 1, 1), (1, 2, 2), (2, 1, 1), (2, 2, 3)",
+            "UPDATE runs SET courseId = id - 9",
+        ] {
+            client.call(request(&format!("eventctl/{event_id}/sql"), "exec", &format!(r#"["{sql}",{{}}]"#), "fanda", AccessLevel::Write)).await.unwrap();
+        }
+        let api_token = read_api_token(&mut client, event_id, "fanda").await.unwrap();
+        client.signals.clear();
+
+        // the start is punched 1 min after the stage start
+        let card_id = client.call(push_read_card_request(&api_token, &read_card_cpon(777), "reader")).await.unwrap().as_int();
+        assert_eq!(read_run(&mut client, event_id, 10).await, r#"["Novak","ABC1234",777,60000,1000999,940999,0,0]"#);
+        let recchngs = take_recchng_signals(&mut client, event_id);
+        let recchngs = recchngs.iter().map(|r| r.as_map()).map(|r| (r["table"].as_str(), r["id"].as_int(), r["op"].as_str())).collect::<Vec<_>>();
+        assert_eq!(recchngs, [("runs", 10, "Update"), ("cards", card_id, "Insert")]);
+
+        // control 33 is missing
+        client.call(push_read_card_request(&api_token, &read_card_cpon(888), "reader")).await.unwrap();
+        assert_eq!(read_run(&mut client, event_id, 11).await, r#"[null,null,888,60000,1000999,940999,1,1]"#);
+        let cards = query_rows(&mut client, event_id, "SELECT runId, runIdAssignTS IS NOT NULL, runIdAssignError FROM cards ORDER BY id").await;
+        assert_eq!(cards.iter().map(|row| row.to_cpon()).collect::<Vec<_>>(), ["[10,1,null]", r#"[11,1,"Missing codes: 2-33"]"#]);
+    });
+}
+
+#[test]
 fn list_methods_returns_minimal_roles() {
     smol::block_on(async {
         let mut client = TestClient::new().await;

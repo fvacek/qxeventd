@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use async_sqlite::Pool;
+use async_sqlite::{Pool, rusqlite::Connection};
 use async_trait::async_trait;
 use qxsql::sql::{ExecResult, QueryResult, RecChng};
 use qxsql::sql::Record;
@@ -32,6 +32,21 @@ impl LocalEventSqlApi {
         let event = self.opened_event()?;
         let db = event.use_db().await?;
         LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone()).query_read_only(query, params).await
+    }
+    /// Runs `func` in a transaction of the event DB, then emits `recchng` for the changes it returns.
+    pub async fn transaction_with_recchng<T: Send + 'static>(&self, func: impl FnOnce(&Connection) -> anyhow::Result<(T, Vec<RecChng>)> + Send + 'static) -> anyhow::Result<T> {
+        let (result, changes) = {
+            let event = self.opened_event()?;
+            let db = event.use_db().await?;
+            LocalDbSqlApi::new(Pool::clone(&db), self.rpc_client.clone()).transaction(func).await?
+        };
+        for change in changes {
+            // It is committed already, an error would tell the caller that nothing was changed.
+            if let Err(err) = self.emit_recchng(change).await {
+                log::error!("Cannot emit recchng of event {}: {err}", self.event_id);
+            }
+        }
+        Ok(result)
     }
     // pub async fn create_record_event(&self, table: &str, record: &Record, issuer: Option<String>) -> anyhow::Result<i64> {
     //         return self.create_record_with_recchng(table, record, issuer).await;

@@ -20,8 +20,8 @@ use crate::qxeventconfig::Role;
 use crate::remotedbsqlapi::RemoteEventSqlApi;
 use crate::runchange::{CompetitorChange, EffectiveMasterDbSqlApi, RunChange, update_batch, update_competitor, update_run};
 use crate::qe::{EventConfig, eventconfignode};
-use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, SiMillis, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
-use crate::{anyhow_to_rpc_error, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
+use crate::qefeed::{self, FeedOp, QxChangeData, QxChangeFeedRecord, QxChangeUpdate, ReadCard, META_FEED_COUNT, META_FEED_READ, META_FEED_LAST_ID, META_FEED_TRIM, SIG_LAST_ID_CHNG};
+use crate::{anyhow_to_rpc_error, cardcheck, filenode, resolve_error, split_first_fragment, str_to_rpc_error};
 use crate::state::{SIG_EVENT_DB_MODE_CHNG, SIG_EVENT_IS_OPEN_CHNG, SIG_EVENT_RECORD_CHNG, open_event, pushed_event_db_file, EventDbMode, EventId, EventListItem, EventRecord, EventRecordWithToken, EventRecordChange, SharedAppState, State};
 
 
@@ -1056,7 +1056,8 @@ struct PushReadCardParams {
     sender: Option<String>,
 }
 
-/// Writes the card readout to the master event DB in Master DB mode, returns the `cards` ID.
+/// Writes the card readout to the master event DB in Master DB mode, where it is assigned to a run,
+/// checked, and the run result is set. Returns the `cards` ID.
 /// The master DB is in QuickEvent in Replica DB mode, the card is queued in the qxChangesFeed then,
 /// the feed record ID is returned. The sender is stored in the feed only, the `cards` table has no column for it.
 async fn push_read_card(app_state: &SharedAppState, event_id: EventId, params: PushReadCardParams, user_id: Option<String>, client_cmd_tx: &ClientCommandSender) -> Result<RpcValue, RpcError> {
@@ -1065,7 +1066,7 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, params: P
         EventDbMode::Master => {
             let qxsql = LocalEventSqlApi::new(event_id, app_state.clone(), client_cmd_tx.clone());
             let (_, current_stage) = EventConfig::load_stages(&qxsql).await.map_err(anyhow_to_rpc_error)?;
-            let id = write_read_card(&qxsql, &card, current_stage).await.map_err(anyhow_to_rpc_error)?;
+            let id = write_read_card(&qxsql, card, current_stage).await.map_err(anyhow_to_rpc_error)?;
             shvproto::to_rpcvalue(&id).map_err(|err| str_to_rpc_error(&err.to_string()))
         }
         EventDbMode::Replica => {
@@ -1088,30 +1089,11 @@ async fn push_read_card(app_state: &SharedAppState, event_id: EventId, params: P
     }
 }
 
-/// Writes the card readout of `stage` to the master event DB, returns the `cards` ID.
-async fn write_read_card(qxsql: &LocalEventSqlApi, card: &ReadCard, stage: usize) -> anyhow::Result<qxsql::RecId> {
-    qxsql.create_record_with_recchng("cards", &read_card_record(card, stage as i64), None).await
-}
-
-/// QuickEvent SI time of a card without the time.
-const NO_SI_TIME: i64 = 0xEEEE;
-
-/// `cards` table record of the card readout of `stage_id`, like QuickEvent CardReaderPlugin::saveCardToSql() makes it.
-/// The card is not assigned to a run. QuickEvent stores card times in seconds, `0xEEEE` if there is none,
-/// a punch as `[code, seconds, msec]`. The whole card is stored as JSON in `data`.
-fn read_card_record(card: &ReadCard, stage_id: i64) -> qxsql::Record {
-    let si_time = |time: Option<SiMillis>| time.map_or(NO_SI_TIME, |SiMillis(ms)| ms / 1000);
-    let punches = card.punches.iter().map(|punch| [punch.code, punch.time.0 / 1000, punch.time.0 % 1000]).collect::<Vec<_>>();
-    record_from_slice(&[
-        ("stageId", stage_id.into()),
-        ("stationNumber", 0.into()),
-        ("siId", card.card_number.into()),
-        ("checkTime", si_time(card.check_time).into()),
-        ("startTime", si_time(card.start_time).into()),
-        ("finishTime", si_time(card.finish_time).into()),
-        ("punches", serde_json::to_string(&punches).unwrap_or_default().into()),
-        ("data", serde_json::to_string(card).unwrap_or_default().into()),
-    ])
+/// Writes the card readout of `stage` to the master event DB, assigns it to a run and updates the run,
+/// see [`cardcheck::write_read_card`]. Returns the `cards` ID.
+async fn write_read_card(qxsql: &LocalEventSqlApi, card: ReadCard, stage: usize) -> anyhow::Result<qxsql::RecId> {
+    let stage = i64::try_from(stage)?;
+    qxsql.transaction_with_recchng(move |conn| cardcheck::write_read_card(conn, &card, stage)).await
 }
 
 /// Appends the late entry update to the event qxChangesFeed and emits its new last ID.
@@ -1231,7 +1213,7 @@ pub(crate) async fn replay_queued_changes(app_state: &SharedAppState, event_id: 
                     let stage = EventConfig::load(&qxsql).await
                         .map_err(|err| anyhow::anyhow!("Failed to load config of event {event_id}: {err}, {lost}"))?
                         .stage_at(update.created);
-                    write_read_card(&qxsql, &card, stage).await
+                    write_read_card(&qxsql, card, stage).await
                         .map_err(|err| anyhow::anyhow!("Failed to write queued read card {update_id} of event {event_id}: {err}, {lost}"))?;
                 }
             }

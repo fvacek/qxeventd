@@ -32,6 +32,7 @@ mod dbsnapshot;
 mod filenode;
 mod qxchange;
 mod runchange;
+mod cardcheck;
 mod qxeventconfig;
 mod qe;
 mod qefeed;
